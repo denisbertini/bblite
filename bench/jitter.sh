@@ -33,7 +33,7 @@ start_load() {
     setsid bash -c '
         while [ ! -e "$1/stop" ]; do
             f="$2/.load.$RANDOM"
-            dd if=/dev/urandom of="$f" bs=1M count=$3 oflag=direct status=none 2>/dev/null \
+            dd if=/dev/zero of="$f" bs=1M count=$3 oflag=direct status=none 2>/dev/null \
               || dd if=/dev/zero of="$f" bs=1M count=$3 conv=fsync status=none || break
             rm -f "$f"
         done' _ "$STAGE" "$STORE" "$LOADMB" &
