@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHUNK (1024 * 1024)
@@ -41,7 +42,8 @@ static int write_pass(const char* path, long total, int do_fsync)
 int main(int argc, char** argv)
 {
     if (argc < 4) {
-        fprintf(stderr, "usage: %s plain|fsync|stdio|rewrite|verify <path> <MB>\n", argv[0]);
+        fprintf(stderr, "usage: %s plain|fsync|stdio|rewrite|verify <path> <MB>   |   loop <pathbase> <MB> <N> <gap_ms>\n",
+                argv[0]);
         return 2;
     }
     const char* mode = argv[1];
@@ -55,6 +57,37 @@ int main(int argc, char** argv)
         for (int pass = 0; pass < 3; pass++)
             if (write_pass(path, total, 0))
                 return 1;
+        return 0;
+    }
+
+    if (!strcmp(mode, "loop")) {      // cadence: N checkpoints in ONE process
+        const int n = argc > 4 ? atoi(argv[4]) : 8;          // argv[2]=path BASE
+        const int gap_ms = argc > 5 ? atoi(argv[5]) : 200;   // fake compute
+        unsigned char* buf = malloc(CHUNK);
+        for (int i = 0; i < n; i++) {
+            char p[1024];
+            snprintf(p, sizeof p, "%s_%04d", path, i % 2);   // rotate 2 slots
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd < 0) { perror("open loop"); return 1; }
+            for (long off = 0; off < total; off += CHUNK) {
+                fill(buf, off);
+                long put = 0;
+                while (put < CHUNK) {
+                    ssize_t w = write(fd, buf + put, CHUNK - put);
+                    if (w <= 0) { perror("write loop"); return 1; }
+                    put += w;
+                }
+            }
+            if (close(fd) != 0) { perror("close loop"); return 1; }
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            printf("CHKPT %d %.3f\n", i + 1,
+                   (double)(t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
+            fflush(stdout);
+            struct timespec g = {gap_ms / 1000, (long)(gap_ms % 1000) * 1000000L};
+            nanosleep(&g, 0);
+        }
         return 0;
     }
 
