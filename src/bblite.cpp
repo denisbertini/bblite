@@ -38,7 +38,9 @@
 // (magic static = runtime init, thread-safe, immune to init-order).
 //
 // SPDX-License-Identifier: MIT
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <fnmatch.h>
@@ -112,6 +114,7 @@ struct Config {
     bool verbose = false;
     bool mpiSync = false;                 // PMPI rendezvous interpose (v1)
     std::string statsPath;                // BBLITE_STATS: dump <path>.<pid>.json at exit
+    int retryLimit = 8;                   // failed-drain retries per file before permanent
 };
 
 // Observable decisions: the envelope is the product, so every one of them
@@ -134,6 +137,9 @@ struct Entry {
     bool published = false;               // a final image exists on the store
     bool queued = false;
     bool tombstone = false;               // unlinked before drain completed
+    unsigned retries = 0;                 // failed drain attempts
+    bool permFailed = false;              // retry budget exhausted (loud!)
+    int lastErr = 0;                      // errno of the last failed attempt
 };
 using EntryPtr = std::shared_ptr<Entry>;
 
@@ -148,6 +154,7 @@ struct State {
     std::unordered_map<FILE*, int> ourFile;    // fdopen'd FILE* -> app fd
     std::atomic<bool> stop{false};
     std::atomic<int> live{0};             // workers currently inside a drain
+    std::atomic<int> permFailed{0};       // files whose retry budget is gone
     std::atomic<uint64_t> seq{0};
     std::vector<std::thread> workers;
     std::atomic<bool> wmWarned{false};
@@ -299,14 +306,16 @@ bool copyRange(Entry& e, uint64_t from, uint64_t size)
     const size_t slash = e.finalPath.rfind('/');
     if (slash != std::string::npos && mkdirP(e.finalPath.substr(0, slash)) != 0)
     {
-        fprintf(stderr, "bblite[%d]: cannot create store dir for %s (%s)\n", (int)getpid(),
-                e.finalPath.c_str(), strerror(errno));
+        e.lastErr = errno ? errno : EIO;
+        logMsg("cannot create store dir for %s (%s)\n", e.finalPath.c_str(),
+               strerror(e.lastErr));
         return false;
     }
     int out = R->open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (out < 0)
     {
-        fprintf(stderr, "bblite[%d]: cannot open %s (%s)\n", (int)getpid(), tmp, strerror(errno));
+        e.lastErr = errno ? errno : EIO;
+        logMsg("cannot open %s (%s)\n", tmp, strerror(e.lastErr));
         return false;
     }
     static const size_t CHUNK = 8u << 20;
@@ -346,10 +355,13 @@ bool copyRange(Entry& e, uint64_t from, uint64_t size)
         fsyncDirOf(e.finalPath);
     if (!ok)
     {
+        const int err = errno ? errno : EIO; // capture before unlink clobbers it
         R->unlink(tmp);
         G->cnt.drainFailures.fetch_add(1);
-        fprintf(stderr, "bblite[%d]: drain of %s failed (%s)\n", (int)getpid(),
-                e.finalPath.c_str(), strerror(errno));
+        e.lastErr = err;
+        // Per-attempt noise belongs to verbose; the loud report is the
+        // FINAL failure in the worker once the retry budget is gone.
+        logMsg("drain attempt on %s failed (%s)\n", e.finalPath.c_str(), strerror(err));
         return false;
     }
     e.copied = size;
@@ -363,9 +375,18 @@ bool drainEntry(Entry& e)
 {
     for (;;)
     {
+        // Staging fd already released (drain-completion cleanup, slot-reuse
+        // reset): a published entry is done by definition; an unpublished
+        // one lost its data - let the retry ladder turn that into a loud
+        // failure, never a silent success.
+        if (e.stageFd < 0)
+            return e.published;
         struct stat st;
-        if (e.stageFd < 0 || R->fstat(e.stageFd, &st) != 0)
+        if (R->fstat(e.stageFd, &st) != 0)
+        {
+            e.lastErr = errno ? errno : EIO;
             return false;
+        }
         // Equality, not >=: a file that SHRANK since its publish (app
         // ftruncate) must be re-published, or the store keeps the oversized
         // stale image. The published flag covers the zero-size checkpoint.
@@ -405,10 +426,45 @@ void workerLoop()
             e->queued = false;
             G->live.fetch_add(1);
         }
+        bool ok = true;
         {
             std::lock_guard<std::mutex> lk(G->mtx);
             if (!e->tombstone)
-                drainEntry(*e);
+                ok = drainEntry(*e);
+        }
+        if (!ok)
+        {
+            // Retry policy: exponential backoff (200 ms .. 3.2 s), bounded
+            // budget (BBLITE_RETRY_LIMIT). Exhaustion is PERMANENT and LOUD:
+            // the file stays staged, the commit barrier reports failure, and
+            // the exit path converts it to exit code 70. Silent loss is the
+            // one outcome this design refuses.
+            const int backoff =
+                std::min(3200, (int)(200u << std::min<unsigned>(e->retries, 4u)));
+            std::this_thread::sleep_for(std::chrono::milliseconds(backoff));
+            std::lock_guard<std::mutex> lk(G->mtx);
+            ++e->retries;
+            if (e->retries <= (unsigned)G->cfg.retryLimit && !e->tombstone)
+            {
+                logMsg("retry %u for %s (%s)\n", e->retries, e->finalPath.c_str(),
+                       strerror(e->lastErr));
+                G->queue.push_back(e); // requeue while still counted live
+                e->queued = true;
+                G->cv.notify_one();
+            }
+            else if (!e->permFailed && !e->tombstone)
+            {
+                e->permFailed = true;
+                G->permFailed.fetch_add(1);
+                fprintf(stderr,
+                        "bblite[%d]: FINAL FAILURE draining %s after %u retries: %s -- "
+                        "data stays staged; commit points will report failure\n",
+                        (int)getpid(), e->finalPath.c_str(), e->retries,
+                        strerror(e->lastErr));
+            }
+            G->live.fetch_sub(1);
+            G->cv.notify_all();
+            continue;
         }
         {
             std::lock_guard<std::mutex> lk(G->mtx);
@@ -501,7 +557,11 @@ int openCommon(int dirfd, const char* path, int flags, mode_t mode)
         if ((flags & O_TRUNC) && e->refs == 0)
         {
             // checkpoint slot reused: finish the old version first, then reset
-            drainEntry(*e);
+            if (!drainEntry(*e) && !e->permFailed)
+                fprintf(stderr,
+                        "bblite[%d]: WARNING slot reuse of %s: previous version was "
+                        "NOT published (store unavailable) and is discarded\n",
+                        (int)getpid(), abs.c_str());
             if (e->stageFd >= 0)
             {
                 R->close(e->stageFd);
@@ -676,15 +736,18 @@ int realBarrier(unsigned long long comm)
 
 // Drains everything staged (open files included: their consistent prefix,
 // exactly fsync semantics) and blocks until all lanes are idle. Returns
-// false if the cap elapsed; never deadlocks. Used by the commit barrier at
-// destructor time and by every MPI rendezvous when BBLITE_MPI_SYNC=1.
+// false on timeout OR when any file reached permanent failure (data on the
+// store is then NOT complete: callers that continue would read stale bytes).
+// Never deadlocks. Used by the commit barrier at destructor time and by
+// every MPI rendezvous when BBLITE_MPI_SYNC=1.
 bool drainAllAndWait(int timeoutMs)
 {
     G->cnt.commitBarriers.fetch_add(1);
     {
         std::lock_guard<std::mutex> lk(G->mtx);
         for (auto& kv : G->byFinal)
-            enqueueLocked(kv.second);
+            if (!kv.second->permFailed)
+                enqueueLocked(kv.second);
     }
     const int spinMs = 10;
     for (int spin = 0; spin < timeoutMs / spinMs; ++spin)
@@ -695,12 +758,28 @@ bool drainAllAndWait(int timeoutMs)
             idle = G->queue.empty() && G->live.load() == 0;
         }
         if (idle)
-            return true;
+            return G->permFailed.load() == 0;
         std::this_thread::sleep_for(std::chrono::milliseconds(spinMs));
     }
     fprintf(stderr, "bblite[%d]: WARNING commit barrier timed out after %d ms\n",
             (int)getpid(), timeoutMs);
     return false;
+}
+
+// A commit point whose failure cannot be survived: continuing past a
+// barrier or close whose bytes did not reach the store would hand peers
+// (or the restart) silently stale data. Exit code 70 (EX_SOFTWARE) is the
+// loud, scheduler-visible no.
+void commitOrDie(int timeoutMs, const char* where)
+{
+    if (drainAllAndWait(timeoutMs))
+        return;
+    fprintf(stderr,
+            "bblite[%d]: FATAL: commit point at %s FAILED - checkpoints not fully "
+            "published; refusing to continue (see FINAL FAILURE above)\n",
+            (int)getpid(), where);
+    fflush(stderr);
+    _exit(70);
 }
 
 bool mpiSyncActive()
@@ -721,13 +800,14 @@ void statsDump()
     const int n = snprintf(buf, sizeof buf,
                            "{\"pid\": %d, \"enabled\": %d, \"files_staged\": %llu, "
                            "\"files_published\": %llu, \"bytes_published\": %llu, "
-                           "\"drain_failures\": %llu, \"watermark_waits\": %llu, "
-                           "\"commit_barriers\": %llu}\n",
+                           "\"drain_failures\": %llu, \"perm_failed\": %d, "
+                           "\"watermark_waits\": %llu, \"commit_barriers\": %llu}\n",
                            (int)getpid(), G->cfg.enabled ? 1 : 0,
                            (unsigned long long)G->cnt.filesStaged.load(),
                            (unsigned long long)G->cnt.filesPublished.load(),
                            (unsigned long long)G->cnt.bytesPublished.load(),
                            (unsigned long long)G->cnt.drainFailures.load(),
+                           G->permFailed.load(),
                            (unsigned long long)G->cnt.watermarkWaits.load(),
                            (unsigned long long)G->cnt.commitBarriers.load());
     if (n <= 0)
@@ -845,6 +925,10 @@ void initOnce()
             cfg.mpiSync = atoi(v) != 0;
         if (const char* v = getenv("BBLITE_STATS"))
             cfg.statsPath = v;
+        if (const char* v = getenv("BBLITE_RETRY_LIMIT"))
+            cfg.retryLimit = atoi(v);
+        if (cfg.retryLimit < 0)
+            cfg.retryLimit = 0;
         if (cfg.lanes < 1)
             cfg.lanes = 1;
         if (cfg.enabled && (cfg.store.empty() || cfg.stageDir.empty() || cfg.patterns.empty()))
@@ -881,8 +965,17 @@ __attribute__((destructor)) void bbliteDtor()
 {
     if (G == nullptr || !G->cfg.enabled)
         return;
-    drainAllAndWait(3600000); // up to 1 h: never exit undrained
+    const bool published = drainAllAndWait(3600000); // up to 1 h: never exit undrained
     statsDump(); // final counters land before the process disappears
+    if (!published)
+    {
+        fprintf(stderr,
+                "bblite[%d]: FATAL: exiting with checkpoints NOT published (exit 70) - "
+                "restart from the previous checkpoint, NOT from these files\n",
+                (int)getpid());
+        fflush(stderr);
+        _exit(70);
+    }
     G->stop.store(true);
     G->cv.notify_all();
     for (auto& t : G->workers)
@@ -1159,7 +1252,7 @@ int MPI_Barrier(unsigned long long comm)
     const int rc = realBarrier(comm); // writers have issued all their writes
     if (rc == 0 && mpiSyncActive())
     {
-        drainAllAndWait(3600000); // this rank's bytes durable on the store...
+        commitOrDie(3600000, "MPI_Barrier"); // this rank's bytes durable...
         return realBarrier(comm); // ...then wait for every peer's drain
     }
     return rc;
@@ -1181,7 +1274,7 @@ int MPI_File_close(unsigned long long* fh)
     // Per-rank durability at close; CROSS-rank visibility still needs the
     // next (interposed) MPI_Barrier, which checkpoint codes always have.
     if (rc == 0 && mpiSyncActive())
-        drainAllAndWait(3600000);
+        commitOrDie(3600000, "MPI_File_close");
     return rc;
 }
 
@@ -1193,19 +1286,20 @@ int MPI_Finalize(void)
                               ? dlsym(RTLD_NEXT, "PMPI_Finalize")
                               : dlsym(RTLD_NEXT, "MPI_Finalize");
     if (R->pmpiFinalize && G && G->cfg.enabled && !G->stop.load())
-        drainAllAndWait(3600000); // while the runtime (and logging) is alive
+        commitOrDie(3600000, "MPI_Finalize"); // while the runtime is still alive
     return R->pmpiFinalize ? reinterpret_cast<int (*)(void)>(R->pmpiFinalize)() : 0;
 }
 
 // Public escape hatch for applications that can be linked against (or
 // dlsym'd from) the shim: make every staged byte durable on the store
-// before returning. This is the same barrier the destructor and the MPI
-// rendezvous use, usable from a signal-free, non-MPI context too.
-void bblite_commit_all(void)
+// before returning. 0 = everything published; -1 = NOT complete (permanent
+// drain failure - the caller must treat its new checkpoints as unsound).
+int bblite_commit_all(void)
 {
     initOnce();
     if (G && G->cfg.enabled && !G->stop.load())
-        drainAllAndWait(3600000);
+        return drainAllAndWait(3600000) ? 0 : -1;
+    return 0;
 }
 
 // Write the current counters to BBLITE_STATS.<pid>.json without waiting

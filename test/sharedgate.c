@@ -11,7 +11,9 @@
  * then barrier (all fds open: barrier-commit drains cannot free the shared
  * staging inode because refs>0), then close, then barrier-commit, verify.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <fcntl.h>
 #include <limits.h>
 #include <mpi.h>

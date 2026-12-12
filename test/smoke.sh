@@ -97,4 +97,29 @@ assert d["bytes_published"] >= 8 * 1024 * 1024   # full-image publish (may re-pu
 assert d["commit_barriers"] >= 1                 # the exit barrier counted
 EOF
 
+# 14. hard drain failure = LOUD, never silent: store unwritable -> bounded
+#     retries, then exit code 70 and NOTHING published (a missing file is
+#     honest; a stale one would not be)
+mkdir -p "$ROOT/deadstore" && chmod 500 "$ROOT/deadstore"
+rc=0
+BBLITE_RETRY_LIMIT=2 BBLITE_STORE="$ROOT/deadstore" \
+    $P ./writer plain "$ROOT/deadstore/chkpt_dead" 2 2>$ROOT/dead.err || rc=$?
+chmod 700 "$ROOT/deadstore"
+[ $rc -eq 70 ]                                   || fail "hard failure: exit code $rc != 70"
+grep -q 'FINAL FAILURE' "$ROOT/dead.err"         || fail "hard failure: not loud"
+grep -q 'FATAL' "$ROOT/dead.err"                 || fail "hard failure: no FATAL at exit"
+[ ! -e "$ROOT/deadstore/chkpt_dead" ]            || fail "hard failure: partial file published"
+rm -rf "$ROOT/deadstore"
+
+# 15. transient store failure self-heals: store blocked for ~1 s during a
+#     checkpoint cadence -> retries absorb it, exit 0, ALL checkpoints present
+$P ./writer loop "$STORE/chkpt_heal" 2 6 300 >/dev/null &
+LOOPPID=$!
+sleep 0.6; chmod 500 "$STORE"
+sleep 0.6; chmod 700 "$STORE"
+wait $LOOPPID                                      || fail "transient: writer exit != 0"
+for i in 0000 0001; do
+    [ -f "$STORE/chkpt_heal_$i" ]                  || fail "transient: healed file $i missing"
+done
+
 echo "SMOKE OK"

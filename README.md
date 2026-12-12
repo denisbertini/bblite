@@ -80,6 +80,7 @@ Nothing matches → nothing changes: with `BBLITE` unset, or a file outside
 | `BBLITE_WATERMARK_PCT` | `80` | Staging-fs usage (%) at which new checkpoint opens wait for the drain (bounded ~30 s, then proceed with warning — never deadlocks). |
 | `BBLITE_DRAIN_LANES` | `4` | Background drain threads. Per-lane throughput is store-per-stream-bound (~0.4 GiB/s measured); width is how you scale. |
 | `BBLITE_MPI_SYNC` | `0` | Interpose `MPI_Barrier` / `MPI_File_close` / `MPI_Finalize`: staged bytes become durable at close and visible across ranks at every barrier (double-barrier commit). Adds real drain work at each barrier — opt in deliberately. |
+| `BBLITE_RETRY_LIMIT` | `8` | Failed-drain retries per file (exponential backoff 200 ms … 3.2 s). Exhaustion is permanent and LOUD: the file stays staged, every commit point reports failure, and the process exits with code **70** instead of pretending the checkpoint exists. |
 | `BBLITE_VERBOSE` | `0` | Log staging/drain decisions to stderr. |
 | `BBLITE_STATS` | — | Prefix for a per-process JSON of the decision counters (`<prefix>.<pid>.json`: files staged/published, bytes published, drain failures, watermark waits, commit barriers). Written at exit; `bblite_stats_dump()` mid-run. |
 
@@ -105,6 +106,14 @@ visibility begins at each writer's exit (or its explicit `fsync`). With
 bytes are durable on the store when `MPI_File_close` returns and visible
 to every rank when `MPI_Barrier` returns (`test/run_mpi.sh` gates this).
 
+**Failure behavior (never silent):** a store error retries with bounded
+backoff; when a file's retry budget is gone the failure is permanent and
+announced (`FINAL FAILURE`), every later commit point keeps reporting it,
+and the run ends with exit code **70** plus a `FATAL` line — a failed
+checkpoint is a loud, scheduler-visible fact, never a silently stale file.
+Linked-in code can also call `bblite_commit_all()` (`include/bblite.h`)
+for an explicit 0/-1 commit result.
+
 ## Positioning
 
 Adjacent prior art, all of which bblite must be measured against:
@@ -117,7 +126,8 @@ Cloudian; DAOS as the new-stack alternative), and the implicit baseline:
 bblite's differentiators are the *governor*, not the intercept: measured-currency
 drain scheduling, explicit degradation semantics, and the exit-commit
 correctness model in ~zero-dependency user space. Its big sibling
-[bbstage](https://github.com/your-org/bbstage) does the same architecture
+[bbstage](https://github.com/denisbertini/ADIOS2) (documentation:
+<https://denisbertini.github.io/bbstage-docs/>) does the same architecture
 *inside* ADIOS2; bblite generalizes it below the framework, at the cost of
 the POSIX semantics surface above.
 

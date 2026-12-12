@@ -38,7 +38,7 @@ beyond libc/pthread; optional MPI runtime detected at runtime):
 
 | gate | what it proves | status |
 |---|---|---|
-| `test/smoke.sh` (13 tests) | spill, stdio, fsync barrier, slot reuse, passthrough, cadence soak, disabled-mode, **split-publish regression**, shrink re-publish, sparse grow, **rename chains**, unlink-no-resurrect, stats counters | PASS (gcc, clang) |
+| `test/smoke.sh` (15 tests) | spill, stdio, fsync barrier, slot reuse, passthrough, cadence soak, disabled-mode, **split-publish regression**, shrink re-publish, sparse grow, **rename chains**, unlink-no-resurrect, stats counters, **hard store failure -> exit 70 loud failure**, **transient failure self-heal** | PASS (gcc, clang) |
 | `test/run_mpi.sh mpigate` (np=2, np=4) | POSIX and MPI-IO (ROMIO) checkpoint paths written under the shim; cross-rank visibility after one `MPI_Barrier`; byte-exact verify of every rank's files by every rank | PASS (Intel MPI, MPICH/CI) |
 | `test/run_mpi.sh sharedgate` (np=2, np=4) | **same-node multi-rank shared file**: N disjoint ranges of ONE logical file, barrier-commit, byte-exact full-file verify. Scope is honest: same-node only — multi-node shared files are the v2 log-merge design | PASS (Intel MPI) |
 | `BBLITE_STATS` | decision counters exact (asserted by smoke 13); the money experiment's measurement channel | PASS |
@@ -131,10 +131,14 @@ acceleration from staging.
   publishes zeros); `stat`/`statx` completeness; `fallocate` interpose
   check; mmap warning instrumentation (v1: warn once per staged file
   that gets mmap'd).
-* Robustness: per-file drain retry with capped backoff + loud final
-  failure (never silent); `bblite_commit_all()` error channel (return
-  int); ~~stats export~~ **done** (`BBLITE_STATS` JSON, asserted by
-  smoke 13) — the money experiment can consume it directly.
+* Robustness: ~~per-file drain retry with capped backoff + loud final
+  failure~~ **done** (exponential 200 ms…3.2 s, `BBLITE_RETRY_LIMIT=8`;
+  exhaustion = permanent, announced, keeps failing every commit point,
+  exit code 70 - smoke 14/15 cover hard and transient stores);
+  ~~`bblite_commit_all()` error channel~~ **done** (returns 0/-1;
+  `include/bblite.h` is the public API); ~~stats export~~ **done**
+  (`BBLITE_STATS` JSON incl. `perm_failed`, asserted by smoke 13) — the
+  money experiment can consume it directly.
 * Governor: init-time store probe (W buffered streams, ramp to plateau —
   same discipline as DESIGN §3) to auto-size `BBLITE_DRAIN_LANES`;
   per-lane pacing token bucket so a store slowdown degrades smoothly
@@ -216,6 +220,12 @@ to the README with a *reason*, never silently skipped.
   at `MPI_Barrier` (double-barrier pattern, opt-in `BBLITE_MPI_SYNC=1`),
   belt-and-braces at `MPI_Finalize` and process exit. ABI-width detection
   for MPICH(int) vs OpenMPI(pointer) handles, no MPI headers compiled in.
+* 2026-12: failed drains retry with bounded exponential backoff; budget
+  exhaustion is PERMANENT + LOUD and converts every commit point (incl.
+  process exit) into exit code 70. A run that cannot publish its
+  checkpoints must fail visibly at the scheduler level; continuing would
+  hand the restart path stale data, which is the one sin this design
+  never commits.
 * 2026-12: v2 will be log-structured staging + barrier-annotated merge,
   not distributed locks; merging belongs in the drain, the only component
   already built for sequential bulk traffic.

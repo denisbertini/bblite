@@ -11,7 +11,9 @@
  * build: mpicc -O2 -o mpigate test/mpigate.c
  * run:   see test/run_mpi.sh
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <fcntl.h>
 #include <limits.h>
 #include <mpi.h>

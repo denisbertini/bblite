@@ -17,6 +17,7 @@ when bytes become visible to whom. Everything else is plumbing.
 | other nodes, before any of the above | *no guarantee, by design.* Do not read a peer's checkpoint mid-drain. |
 | node crash before writer exit | staged-only data is lost — identical to every burst-buffer and to the page cache. Durability begins at `fsync`/exit. |
 | store crash mid-drain | atomic publish: final name never points to partial data (tmp+rename). A crash may leave `.bblite-tmp.*` litter, never corruption. |
+| store *down* during drain | bounded exponential retries; exhaustion is permanent and loud: commit points fail, exit code 70 (smoke 14/15). Never a silently stale or missing checkpoint. |
 
 The v0 commit barrier is process exit because in a checkpoint workflow the
 process exit is already a cluster-wide rendezvous (allocation boundary).

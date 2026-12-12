@@ -1,7 +1,9 @@
 // writer.c - deterministic checkpoint writer/verifier for bblite tests.
 // usage: writer plain|fsync|stdio|rewrite|verify <path> <MB>
 // content: byte at offset k == (k*31 + k/8128) & 0xff  (position-dependent)
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
