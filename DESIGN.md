@@ -20,10 +20,11 @@ when bytes become visible to whom. Everything else is plumbing.
 
 The v0 commit barrier is process exit because in a checkpoint workflow the
 process exit is already a cluster-wide rendezvous (allocation boundary).
-Mid-run rendezvous (MPI_Barrier hook, `BBLITE_SYNC` control file, or an
-MPI-aware `MPI_File_close` interpose) is roadmap item 4 — the semantics above
-are deliberately conservative so every future hook *adds* visibility instead
-of changing the contract.
+The mid-run rendezvous is now implemented as opt-in `BBLITE_MPI_SYNC=1`
+(interposed `MPI_Barrier`/`MPI_File_close`/`MPI_Finalize`: durability at
+close, cross-rank visibility at the barrier, gate-tested by
+`test/run_mpi.sh`); the semantics above stay deliberately conservative so
+the hook *adds* visibility instead of changing the default contract.
 
 ## 3. The envelope, with measured constants
 
@@ -62,8 +63,8 @@ Interception is trivial; meaningful POSIX is the project. v0 decisions:
 | `unlink` before drain | tombstone: never resurrects a deleted checkpoint | — |
 | stdio (`fopen`) | intercepted + `fdopen` over staged fd; glibc-internal `__open` bypasses the `open` interpose — hence the `fopen/fopen64/fclose` trio | `freopen`, `fmemopen` oddities |
 | `mmap`, `sendfile`, `copy_file_range`, `splice` | **not intercepted** — an mmap write to a staged fd writes the staging inode (fine); to the final path pre-drain (unlikely) bypasses everything | document; warn in v1 |
-| `O_DIRECT` apps | passthrough + warn | none (conservative) |
-| MPI-IO (ROMIO) | ROMIO's file drivers use plain `open/write/close` → likely works; aggregation changes *who* writes which files, which is semantics-neutral for bblite; **data sieving read-modify-write of a peer's undrained file would break the cross-node rule** | must test early (roadmap 1); default advice: `direct` or `romio` with `remove_empty_opaque` off... test, don't reason |
+| `O_DIRECT` apps | staged buffered (flag stripped): the hint targets a page cache the staging tier does not use, and buffered is the measured drain currency; this is also what keeps ROMIO's O_DIRECT *probe* (Intel MPI routes all MPI-IO data through direct fds when it succeeds) inside bblite instead of silently bypassing | `fcntl(F_GETFL)` reports the stripped flag — documented residual |
+| MPI-IO (ROMIO) | gate-tested (Intel MPI 2021, np=2/4): ROMIO's file drivers come through `open`/`close`; its **O_DIRECT probe** is neutralized by staging those opens buffered; per-rank files verified byte-exact across one `MPI_Barrier` | aggregation/sieving hint matrix + shared-file case open (v1/v2 gates, docs/ROADMAP.md §6.2) |
 | HDF5 | POSIX driver fine; MPI_IO driver = MPI-IO case; `HDF5_USE_FILE_LOCKING` interactions with pre-drain `fcntl` (not intercepted → real flock on absent store file: test) | test |
 | `fork` | child: staging disabled (no drain threads in child) | exec'd children re-init normally |
 | MT writer on one fd | serialized under one global mutex; not a design target | fine for MPI ranks |

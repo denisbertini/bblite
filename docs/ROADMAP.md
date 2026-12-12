@@ -1,0 +1,216 @@
+# bblite roadmap — from skeleton to production and publication
+
+> Companion documents: [DESIGN.md](../DESIGN.md) (semantics + measured
+> envelope), [README.md](../README.md) (user-facing). This file is the
+> complete plan: milestones, gates, work packages, prior art, and the
+> publication track. Philosophy inherited from the sibling projects
+> (bbstage engine, sdf2opmd/flash2opmd): **nothing is "done" until a gate
+> proves it, nothing is skipped silently, every number is measured.**
+
+## 0. Mission and defensible claim
+
+Make legacy MPI-IO applications (EPOCH, FLASH, anything writing through
+HDF5/pnetCDF/ROMIO) checkpoint correctly and with low jitter onto storage
+substrates that need **zero out-of-tree kernel modules, zero root, zero
+daemons, and no application changes** — by staging writes on a node-local
+tier and draining them, paced and governed, to a pluggable store.
+
+The publishable intersection (as of the 2025 prior-art scan; verify at
+submission time — the field moves):
+
+| property | UnifyFS | IOFive | BBView | IronHide | LibCOS | **bblite** |
+|---|---|---|---|---|---|---|
+| daemonless (no per-node server, no job prologue) | ✗ | ✗ | ✗ | partial | — | ✓ |
+| runs unprivileged, container-safe | partial | partial | ✗ | ✓ | ✓ | ✓ |
+| staging tier + governed async drain | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ |
+| drain target = pluggable user-space store (XRootD/eos/S3) | ✗ | ✗ | ✗ | ✗ | S3-only, no staging | ✓ (v3) |
+| explicit commit semantics (fsync / barrier / exit) | commit | weak | close-based | — | ✗ | ✓ (v1) |
+| motivated by kernel-client ops/security, not only bandwidth | ✗ | ✗ | ✗ | ✗ | partial | ✓ |
+
+If a competitor ships the third row with the fourth, the claim narrows to
+"daemonless + explicit semantics" — still defensible, but weaker. This is
+why the schedule front-loads the arXiv deposit (Publication track, §7).
+
+## 1. Status: v0.1 (current tree)
+
+Built and gate-tested on Linux/x86-64 (self-consistent, no dependencies
+beyond libc/pthread; optional MPI runtime detected at runtime):
+
+| gate | what it proves | status |
+|---|---|---|
+| `test/smoke.sh` (8 tests) | spill, stdio, fsync barrier, slot reuse, passthrough, cadence soak, disabled-mode, **split-publish regression** | PASS |
+| `test/run_mpi.sh` (np=2, np=4) | POSIX and MPI-IO (ROMIO) checkpoint paths written under the shim; cross-rank visibility after one `MPI_Barrier`; byte-exact verify of every rank's files by every rank | PASS (Intel MPI) |
+
+Fixed/learned on the way (do not regress):
+* **Split-publish corruption (v0)**: re-drain of an fsync-published file
+  renamed a hole-carrying tmp over the published prefix. Now: publish
+  always copies the full staged image; incremental drain returns with the
+  v2 log design. Guarded by smoke test 8.
+* **ROMIO O_DIRECT probe (Intel MPI 2021)**: ROMIO probes the filesystem
+  with an `O_DIRECT` open and, when it succeeds, routes *all* MPI-IO data
+  through direct fds. v0 passed those opens through → MPI-IO silently
+  bypassed staging. Now: `O_DIRECT` is accepted and staged buffered
+  (measured rationale: buffered drain is 25× the currency of direct qd=1).
+* **Collective-open misuse in tests**: `MPI_File_open` over
+  `MPI_COMM_WORLD` with per-rank file names is undefined behavior — the
+  gate uses per-rank singleton comms so each rank is ROMIO's aggregator
+  for its own file.
+
+## 2. Version map with exit gates
+
+Each version ships only when its gate passes; a gate that tests nothing
+counts as failed (discovery guards as in the ADIOS2 fork CI).
+
+### v1 — "the envelope is real" (goal: first public benchmark + arXiv)
+Exit gate:
+1. **Money experiment** on a real parallel filesystem (§6.1): same job
+   ± bblite, idle vs injected co-tenant contention; bblite eliminates the
+   app-time tail and smooths store load, at ≈ equal mean. Numbers published
+   with methodology, like bbstage-docs.
+2. **MPI validation matrix** (§6.2) green: MPICH/Intel/Open MPI ×
+   aggregation on/off × sieving on/off × direct driver on/off ×
+   HDF5 (POSIX + MPI_IO drivers) × ADIOS2 BP5 raw-POSIX path × pnetCDF.
+3. Envelope stress: demand > drain×Δt degrades as predicted (watermark
+   stalls, never ENOSPC, never data loss).
+4. CI on every push: build (gcc+clang) + smoke + MPI gate (mpich and
+   openmpi runners), failure logs published as issues.
+
+### v2 — "shared files across ranks" (the crux; goal: main-conference paper)
+The design decision v0 defers honestly (cross-node rule). MPI-IO shared
+files mean N ranks on M nodes each own disjoint byte ranges of one logical
+file; node-local staging makes M partial local copies. Solution shape
+(IOFive/UnifyFS demonstrated halves; the combination with a governed
+user-space drain is open):
+1. **Per-writer log-structured staging**: each (rank,node) appends opaque
+   `(offset,len,payload)` records to its own staging log — sequential
+   writes, RAM-speed absorb, no partial-file publishing ever.
+2. **PMPI commit rendezvous**: `MPI_File_close` / `MPI_Barrier` /
+   `MPI_File_sync` interposes annotate completion (the v1 barrier-commit
+   machinery is the hook point); the file's global completion point is
+   the barrier.
+3. **Merge during drain**: the drain lane materializes the final object
+   by merging logs in offset order (pure sequential bulk I/O — exactly
+   the traffic shape lanes are built for); publish stays atomic tmp+rename.
+4. **Reader side**: read-after-barrier opens either serve from staged
+   logs (same node) or trigger fetch-on-open (v3 preload).
+Exit gate: ROMIO matrix green **with shared files** (the current gate
+extended: all ranks writing disjoint ranges of ONE file), VerifyIO-style
+trace validation of a real code's MPI-IO traffic, ≥64-rank scale run,
+and byte-exact vs. run-without-bblite for EPOCH SDF and FLASH HDF5 dumps.
+
+### v3 — "no kernel module anywhere, end to end" (goal: production on the target cluster)
+1. **Drain targets behind the scheduler**: `posix-mount` (today) →
+   `xrootd/eos` (reuse the feat-eosw async write pipeline + create-on-open
+   semantics: here they are *easier* than BP5's — whole materialized
+   objects, no sidecar dance) → `s3` (multipart upload).
+2. **Reader preload / stage-in**: drained checkpoints fetched to the
+   staging tier on restart-open; analysis (sdf2opmd/flash2opmd) consume
+   drained files over the same user-space protocols — no mount needed.
+3. **NVMe overflow tier, SLC-aware admission** (staging governor):
+   admit only what fits SLC + drain window; tmpfs-first otherwise
+   (measured cliff: 1.4–2.1 GiB/s burst → ~0.35 GiB/s sustained).
+4. **Fault policy**: node death with undrained staging loses data by
+   design (same as page cache/daemons) — document loudly; optional
+   dual-drain (second target) for critical checkpoints.
+
+### v4 (contingent, pick on v2 results)
+Writeback mode (read-modify-write of undrained files), checkpoint-library
+native adapters (Veloc/SCR/FortIO targets), multi-tenant drain fairness
+(ThemisIO-style policy on the store-admission limit), MPI-IO `read_*`
+acceleration from staging.
+
+## 3. Engineering backlog (cross-cutting)
+
+* Correctness: rename-chain stress (`a→b→c` pre-drain, DESIGN §4);
+  `ftruncate`/`fallocate` interpose (truncation of staged files is
+  currently app-visible only via staging inode — verify ROMIO never
+  ftruncates a staged path); `stat`/`statx` completeness; mmap warning
+  instrumentation (v1: warn once per staged file that gets mmap'd).
+* Robustness: per-file drain retry with capped backoff + loud final
+  failure (never silent); `bblite_commit_all()` error channel (return
+  int); stats export (`BBLITE_STATS=file` JSON: bytes staged/drained,
+  lane rates, watermark stalls) — needed for the money experiment anyway.
+* Governor: init-time store probe (W buffered streams, ramp to plateau —
+  same discipline as DESIGN §3) to auto-size `BBLITE_DRAIN_LANES`;
+  per-lane pacing token bucket so a store slowdown degrades smoothly
+  instead of queueing full-rate lanes against a saturated client.
+* Ops: single-header `bblite.h` for the export API; `BBLITE_LOG=<file>`
+  (rank-stamped, append-safe); version stamp `BBLITE_VERSION` +
+  `--bblite-version` env query for support tickets.
+* Packaging: `make install` of the `.so` + docs; static CI artifact.
+
+## 4. Prior art to beat or cite (2025 scan)
+
+UnifyFS (LOG structured staging, GOTCHA intercept, daemons, commit
+semantics, stage-out via utility; FAST/SC corpus), IOFive (log-structured
+BB, LLNL), BBView (CLUSTER-W 2025: view-buffered MPI-IO, daemon scatter;
+74× UnifyFS claim), CodepFS (ICS'25 collaborative BB), HadaFS (FAST'23
+shared BB at 100k-node scale), GekkoFS, BeeOND, OverWrite (IBM),
+IronHide (metadata-only staging), Buffer (Azure), LibCOS (HPDC'23 PMPI→S3
+maps), ThemisIO (SC'23 BB sharing policy), DAOS (the new-stack answer),
+page cache + dirty-ratio tuning (the implicit baseline). Vendor BBs
+(DDN LDMA, WEKA, VAST) as commercial context. Our stance: cite all,
+measure against UnifyFS + IOFive + raw page cache, position against BBView
+for the MPI-IO case.
+
+## 5. Threats and mitigations
+
+| threat | mitigation |
+|---|---|
+| ROMIO/Intel-MPI internals change (O_DIRECT probe just bit us) | the MPI matrix is a *gate*, not a test plan; version-pinned matrix + nightly on cluster |
+| a daemon-based rival adds an object-store drain | arXiv deposit at v1; emphasize daemonless + semantics table |
+| versioned-glibc-symbol bypass (ROMIO's `pwrite64@GLIBC_2.2.5` bypassed our PLT interpose in tracing) | fd-inode design makes bypassed data ops harmless; path-based ops all come through `openat`-family which we hold; matrix proves it |
+| O_DIRECT stripping detected by an app (F_GETFL) | documented residual risk; warn; add `BBLITE_STRICT=1` to passthrough instead |
+| RAM staging exhaustion on huge dumps | watermark v0 exists; v1 envelope governor + v3 NVMe admission |
+| name collision ("bblite" R package) | decide before arXiv: keep with disambiguating title *bblite: daemonless user-space burst buffering for MPI checkpoint I/O* or rename |
+
+## 6. Experiment designs (normative)
+
+### 6.1 Money experiment (v1 gate 1)
+Arms: (a) direct-to-store, (b) page cache only (`oflag` defaults, kernel
+writeback), (c) bblite staged. Load: none / co-tenant saturating writer
+(`/dev/zero` writers, as in bench/jitter.sh). Metrics: per-checkpoint app
+time (median/p95/max), store-side aggregate rate CDF, watermark-stall
+histogram, total makespan. Sizes: 5–512 MiB per rank × {2,8,32,128} nodes
+on the target cluster; claim: tail elimination + smoothing, equal mean.
+
+### 6.2 MPI validation matrix (v1 gate 2)
+Dimensions: MPI implementation (Intel/MPICH/OpenMPI) × ROMIO hints
+(`romio_ds_write` on/off, `ind_wr_buffer_size` small = aggregation off,
+sieving off, direct driver on/off) × writer (raw POSIX, MPI-IO shared
+file per v2, HDF5 POSIX driver, HDF5 MPI_IO driver, ADIOS2 BP5, pnetCDF)
+× visibility point (fsync, MPI_Barrier, exit). Every cell = mpigate-style
+byte-exact verification, not "did not crash". Cells that cannot pass go
+to the README with a *reason*, never silently skipped.
+
+## 7. Publication track (parallel to versions)
+
+1. **Now/cheap**: bbstage engine paper (shipped + CI-gated + measured):
+   FGCS/TPDS-style or SC/CLUSTER short — independent of bblite.
+2. **At v1**: arXiv tech report "bblite: daemonless user-space burst
+   buffering" with money-experiment numbers + semantics table (§0).
+   Timestamps the claim; matches the bbstage-docs measurement style.
+3. **At v2**: full submission — FAST / SC / IPDPS main track. Required
+   evidence: §6.2 matrix incl. shared files, ≥2 real applications
+   (EPOCH, FLASH) end-to-end byte-exact, baselines vs UnifyFS + IOFive,
+   ≥64 nodes, failure-mode experiments (store stall, node death).
+4. Workshop slot (CLUSTER-W / I/O in Parallel Applications) for v1 while
+   v2 is in build — priority stake + reviewer feedback early.
+
+## 8. Decision log (running)
+
+* 2026-12: fd-inode interposition stays the core: path-based syscalls are
+  interposed, fd-based ops fall through to the staging inode — this is
+  what makes ROMIO's bypassed write calls harmless.
+* 2026-12: publish = full-image tmp+rename until the v2 log design;
+  incremental publish is correctness-hostile (split-publish incident).
+* 2026-12: O_DIRECT accepted+stripped (staging has no cache to bypass;
+  buffered is the measured currency). `BBLITE_STRICT` planned for apps
+  that must see the flag.
+* 2026-12: MPI commit points: durability at `MPI_File_close`, visibility
+  at `MPI_Barrier` (double-barrier pattern, opt-in `BBLITE_MPI_SYNC=1`),
+  belt-and-braces at `MPI_Finalize` and process exit. ABI-width detection
+  for MPICH(int) vs OpenMPI(pointer) handles, no MPI headers compiled in.
+* 2026-12: v2 will be log-structured staging + barrier-annotated merge,
+  not distributed locks; merging belongs in the drain, the only component
+  already built for sequential bulk traffic.

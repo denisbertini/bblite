@@ -1,4 +1,4 @@
 libbblite.so
 writer
+mpigate
 *.o
-.bblite-tmp.*

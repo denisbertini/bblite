@@ -52,4 +52,11 @@ done
 BBLITE=0 $P ./writer plain "$STORE/chkpt_off" 4
 ./writer verify "$STORE/chkpt_off" 4 >/dev/null || fail "BBLITE=0 broken"
 
+# 8. split publish: fsync publishes v1, app keeps writing the same fd,
+#    exit drains the grown file. Guards against incremental-publish renaming
+#    a hole-carrying tmp over the published prefix (v0 regression).
+$P ./writer split "$STORE/chkpt_split" 8
+[ "$(stat -c%s "$STORE/chkpt_split")" = $((16*1024*1024)) ] || fail "split: wrong size"
+./writer verify "$STORE/chkpt_split" 16 >/dev/null || fail "split: prefix clobbered on re-drain"
+
 echo "SMOKE OK"

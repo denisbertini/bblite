@@ -53,6 +53,28 @@ int main(int argc, char** argv)
     if (!strcmp(mode, "plain") || !strcmp(mode, "fsync"))
         return write_pass(path, total, !strcmp(mode, "fsync"));
 
+    if (!strcmp(mode, "split")) {  // write MB, fsync (publish v1), keep
+        // writing to the SAME fd another MB, close: exercises the
+        // incremental re-drain of an already-published file.
+        unsigned char* buf = malloc(CHUNK);
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) { perror("open split"); return 1; }
+        for (int pass = 0; pass < 2; pass++) {
+            for (long off = 0; off < total; off += CHUNK) {
+                fill(buf, (long)pass * total + off);
+                long put = 0;
+                while (put < CHUNK) {
+                    ssize_t w = write(fd, buf + put, CHUNK - put);
+                    if (w <= 0) { perror("split write"); return 1; }
+                    put += w;
+                }
+            }
+            if (pass == 0 && fsync(fd) != 0) { perror("split fsync"); return 1; }
+        }
+        if (close(fd) != 0) { perror("split close"); return 1; }
+        return 0;
+    }
+
     if (!strcmp(mode, "rewrite")) {   // same slot, 3 versions, in one process
         for (int pass = 0; pass < 3; pass++)
             if (write_pass(path, total, 0))

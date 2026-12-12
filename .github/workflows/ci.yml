@@ -1,0 +1,82 @@
+name: CI
+
+# bblite gate: build the shim (gcc + clang), run the POSIX semantics smoke
+# suite and the MPI gate (POSIX + ROMIO MPI-IO checkpoint paths, cross-rank
+# visibility at MPI_Barrier, byte-exact verification). Discovery guards
+# make "ran zero tests" a failure, same discipline as the bbstage fork.
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: bblite-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    permissions:
+      contents: read
+      issues: write
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cc == 'clang' && 'clang++' || 'g++' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MPI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mpich libmpich-dev
+
+      - name: Build
+        run: make 2>&1 | tee ${RUNNER_TEMP}/build.log
+
+      - name: POSIX semantics smoke suite
+        run: |
+          make test 2>&1 | tee ${RUNNER_TEMP}/smoke.log
+          grep -q 'SMOKE OK' ${RUNNER_TEMP}/smoke.log
+
+      - name: MPI gate (np=3, barrier commit)
+        run: |
+          NP=3 bash test/run_mpi.sh 2>&1 | tee ${RUNNER_TEMP}/mpigate.log
+          grep -q 'MPIGATE OK' ${RUNNER_TEMP}/mpigate.log
+
+      - name: Publish failure log as issue (debug aid)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          {
+            for f in build smoke mpigate; do
+              echo "===== $f ====="
+              tail -c 15000 "${RUNNER_TEMP}/$f.log" 2>/dev/null || echo "(missing)"
+            done
+          } > ${RUNNER_TEMP}/log.txt
+          tail -c 50000 ${RUNNER_TEMP}/log.txt > ${RUNNER_TEMP}/log-trim.txt
+          RUN_ID="$RUN_ID" python3 - <<'PY'
+          import json, os, urllib.request
+          body = open(os.path.join(os.environ["RUNNER_TEMP"], "log-trim.txt")).read()
+          data = json.dumps({
+              "title": "CI failure log (run {})".format(os.environ["RUN_ID"]),
+              "body": "Automatic issue from the failing CI run; safe to "
+                      "close.\n\n```\n" + body + "\n```",
+              "labels": ["bug"],
+          }).encode()
+          url = "https://api.github.com/repos/{}/issues".format(
+              os.environ["GITHUB_REPOSITORY"])
+          req = urllib.request.Request(url, data=data, headers={
+              "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28"})
+          r = urllib.request.urlopen(req)
+          print("published", r.status, json.load(r)["html_url"])
+          PY

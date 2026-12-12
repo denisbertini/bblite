@@ -8,11 +8,15 @@ watermarked. Zero root, zero daemons, zero cluster configuration, zero
 application changes — works under any I/O stack (ADIOS2, HDF5, openPMD,
 raw POSIX).
 
-**Status: v0 skeleton.** The staging engine, drain scheduler, watermark,
-commit barrier, and the POSIX semantics surface below exist and pass a
-correctness smoke suite on Linux/x86-64. It is not yet benchmarked, not MPI
-validated, and not production-ready. See [DESIGN.md](DESIGN.md) for the
-consistency model and open problems.
+**Status: v0.1.** The staging engine, drain scheduler, watermark, commit
+barrier, an optional **PMPI commit rendezvous** (`BBLITE_MPI_SYNC=1`:
+durability at `MPI_File_close`, cross-rank visibility at `MPI_Barrier`),
+and the POSIX semantics surface below exist and pass a correctness smoke
+suite plus an MPI gate (POSIX + ROMIO MPI-IO paths, byte-exact
+cross-rank verify after one barrier) on Linux/x86-64. Not yet benchmarked
+on a real parallel filesystem; shared multi-rank files follow in v2.
+Full plan with gates: [docs/ROADMAP.md](docs/ROADMAP.md). Semantics and
+measured envelope: [DESIGN.md](DESIGN.md).
 
 ## Why (and why not just the page cache?)
 
@@ -73,6 +77,7 @@ Nothing matches → nothing changes: with `BBLITE` unset, or a file outside
 | `BBLITE_PATTERN` | — | Space-separated globs matched against file **basename**. Declares what is a checkpoint. |
 | `BBLITE_WATERMARK_PCT` | `80` | Staging-fs usage (%) at which new checkpoint opens wait for the drain (bounded ~30 s, then proceed with warning — never deadlocks). |
 | `BBLITE_DRAIN_LANES` | `4` | Background drain threads. Per-lane throughput is store-per-stream-bound (~0.4 GiB/s measured); width is how you scale. |
+| `BBLITE_MPI_SYNC` | `0` | Interpose `MPI_Barrier` / `MPI_File_close` / `MPI_Finalize`: staged bytes become durable at close and visible across ranks at every barrier (double-barrier commit). Adds real drain work at each barrier — opt in deliberately. |
 | `BBLITE_VERBOSE` | `0` | Log staging/drain decisions to stderr. |
 
 ## Semantics contract (v0)
@@ -87,12 +92,15 @@ Nothing matches → nothing changes: with `BBLITE` unset, or a file outside
 | `rename` | Staged copy renamed + store-side name follows the drain. Rename *out of* the store: passthrough + warning. |
 | `unlink` | Staged copy dropped, drain tombstoned, store-side unlinked if already drained. |
 | process exit | **Commit barrier:** all outstanding drains finish before exit. Restart-after-job-end is always correct. |
-| `O_DIRECT`, `O_TMPFILE`, dirfd-relative opens, `fork` children | Passthrough (warned once / disabled in child). |
+| `O_DIRECT` on a staged file | Accepted, staged **buffered** (the hint targets a cache the staging tier does not use; keeps ROMIO's direct-I/O MPI-IO paths staged instead of bypassing). |
+| `O_TMPFILE`, dirfd-relative opens, `fork` children | Passthrough (warned once / disabled in child). |
 
 **Cross-node rule:** *another rank/job must never read a file while its
 writer's drain is pending.* Same-process visibility is complete; cluster
-visibility begins at each writer's exit (or its explicit `fsync`). For
-mid-run consumers, `fsync` on the writer side is the contract.
+visibility begins at each writer's exit (or its explicit `fsync`). With
+`BBLITE_MPI_SYNC=1` the commit point moves to the MPI program itself:
+bytes are durable on the store when `MPI_File_close` returns and visible
+to every rank when `MPI_Barrier` returns (`test/run_mpi.sh` gates this).
 
 ## Positioning
 
@@ -112,11 +120,13 @@ the POSIX semantics surface above.
 
 ## Roadmap
 
-1. MPI validation matrix: ROMIO/MPI-IO (aggregation + data sieving), HDF5
-   POSIX vs MPI_IO drivers, ADIOS2 BP5 raw-POSIX path.
-2. The money experiment: same job with/without bblite under injected store
-   contention (co-tenant load), app-time distribution + store-side smoothing.
-3. NVMe overflow tier with SLC-aware admission; staging capacity governor
-   tied to the measured-envelope model.
-4. Multi-rank commit rendezvous (visibility at MPI barrier, not only exit).
-5. Direct-vs-buffered drain probe per store at init (auto-size lanes).
+The complete plan, with exit gates and the publication track, is
+[docs/ROADMAP.md](docs/ROADMAP.md). Headlines: **v1** the envelope
+experiment on real Lustre + the full MPI validation matrix + CI; **v2**
+multi-rank shared files (per-writer log staging + barrier-annotated
+merge — the crux); **v3** user-space drain targets (XRootD/eos, S3) so
+the checkpoint path needs no kernel module end to end.
+
+Quick verification commands: `make test` (POSIX semantics smoke) and
+`NP=4 make test-mpi` (MPI gate: POSIX + ROMIO paths, cross-rank
+visibility at the barrier; needs `mpicc`/`mpirun`, skips when absent).

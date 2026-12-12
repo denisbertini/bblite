@@ -18,7 +18,10 @@
 //     and see the latest bytes even before the drain.
 //   * unlink()/rename() of staged files are tracked (tombstone / redirect).
 //   * Process exit drains everything outstanding (destructor commit barrier).
-//   * NOT staged (passthrough + warning once): O_DIRECT, O_TMPFILE,
+//   * O_DIRECT on a staged file is accepted and staged buffered (the O_DIRECT
+//     hint targets a cache the staging tier does not use; ROMIO's direct
+//     probe therefore stages instead of bypassing bblite).
+//   * NOT staged (passthrough + warning once): O_TMPFILE,
 //     dirfd-relative opens, rename onto a path outside the store.
 //   * After fork() the child disables staging (drain workers do not exist).
 //
@@ -88,6 +91,13 @@ struct RealApi {
     FILE* (*fopen)(const char*, const char*);
     FILE* (*fopen64)(const char*, const char*);
     int (*fclose)(FILE*);
+    // MPI entry points, resolved only when an MPI library is present.
+    // The PMPI_* profiling entry points when exported (MPICH family),
+    // otherwise the real MPI_* (Open MPI: MPI_* IS the profiling base).
+    void* pmpiBarrier;
+    void* pmpiFileClose;
+    void* pmpiFinalize;
+    bool mpiCommIsPtr; // Open MPI: MPI_Comm is a pointer; MPICH: int
 };
 RealApi* R = nullptr; // POD pointer; calloc'd at first use (no dynamic init)
 
@@ -100,6 +110,7 @@ struct Config {
     int watermarkPct = 80;                // backpressure threshold on stage fs
     int lanes = 4;                        // drain worker threads
     bool verbose = false;
+    bool mpiSync = false;                 // PMPI rendezvous interpose (v1)
 };
 
 struct Entry {
@@ -338,7 +349,12 @@ bool drainEntry(Entry& e)
             return false;
         if (e.copied >= (uint64_t)st.st_size)
             return true;
-        if (!copyRange(e, e.copied, (uint64_t)st.st_size))
+        // ALWAYS publish the full staged image, never a tail slice: the tmp
+        // file would carry a hole over the already-published prefix and the
+        // rename would clobber it with zeros (found by the split smoke test;
+        // the fsync-then-continue pattern is what checkpoint libraries do).
+        // Incremental drain returns with the log-structured v2 design.
+        if (!copyRange(e, 0, (uint64_t)st.st_size))
             return false;
     }
 }
@@ -411,12 +427,29 @@ int openCommon(int dirfd, const char* path, int flags, mode_t mode)
     const std::string abs = absPath(dirfd, path);
     if (abs.empty() || !underStore(abs) || !basenameMatches(abs))
         return -1;
-    if (flags & (O_DIRECT | O_TMPFILE))
+    if (flags & O_TMPFILE)
     {
         if (!G->directWarned.exchange(true))
-            fprintf(stderr, "bblite[%d]: WARNING %s uses O_DIRECT/O_TMPFILE -> passthrough\n",
+            fprintf(stderr, "bblite[%d]: WARNING %s uses O_TMPFILE -> passthrough\n",
                     (int)getpid(), abs.c_str());
         return -1;
+    }
+    if (flags & O_DIRECT)
+    {
+        // O_DIRECT means "please bypass a page cache we do not use here":
+        // the staging tier (tmpfs) is already RAM-resident and the drain
+        // reads the file back buffered (measured 25x the rate of direct).
+        // So: accept the open, stage it buffered, keep the fd's O_DIRECT
+        // invisible to the app. This is what makes ROMIO's O_DIRECT probe
+        // (and its direct data path on Intel MPI) stage instead of silently
+        // bypassing bblite. Residual: fcntl(F_GETFL) on the fd reports the
+        // stripped flag; acceptable for checkpoint writers, documented.
+        if (!G->directWarned.exchange(true))
+            fprintf(stderr,
+                    "bblite[%d]: NOTE %s opened O_DIRECT -> staged buffered "
+                    "on the staging tier (drain is buffered by design)\n",
+                    (int)getpid(), abs.c_str());
+        flags &= ~O_DIRECT;
     }
 
     // read-only open of a not-yet-drained staged file: serve from staging.
@@ -592,7 +625,66 @@ int fcloseCommon(FILE* f, int* rc)
     return 1;
 }
 
-// -------------------------------------------------------------------- init ---
+// ------------------------------------------------------------------- MPI ---
+// v1 PMPI rendezvous: the commit point of a checkpoint is wherever the MPI
+// program says it is. Interposing MPI_Barrier / MPI_File_close /
+// MPI_Finalize upgrades the visibility contract from "at process exit" to
+//   * MPI_File_close  -> that rank's bytes are durable on the store;
+//   * MPI_Barrier     -> every rank's bytes are VISIBLE on the store;
+//   * MPI_Finalize    -> everything is durable before the runtime goes away.
+// Opt-in via BBLITE_MPI_SYNC=1 (it adds real drain work at every barrier,
+// like bbstage's "durable" CloseMode is opt-in next to the fast default).
+//
+// ABI without headers: no MPI header is compiled in, so the interposed
+// prototypes must be width-compatible with EVERY implementation. MPI_Comm
+// is `int` in the MPICH family (MPICH, Intel MPI) and a pointer in Open
+// MPI; we receive a 64-bit slot (widening an int arg to it is safe on
+// x86-64 SysV, and a pointer never truncates) and forward with the width
+// the detected implementation expects. MPI_File* and FILE-like handle
+// pointers are 64-bit addresses in both families and pass through untouched.
+int realBarrier(unsigned long long comm)
+{
+    if (R->mpiCommIsPtr)
+        return reinterpret_cast<int (*)(void*)>(R->pmpiBarrier)(
+            reinterpret_cast<void*>(comm));
+    return reinterpret_cast<int (*)(int)>(R->pmpiBarrier)(static_cast<int>(comm));
+}
+
+// Drains everything staged (open files included: their consistent prefix,
+// exactly fsync semantics) and blocks until all lanes are idle. Returns
+// false if the cap elapsed; never deadlocks. Used by the commit barrier at
+// destructor time and by every MPI rendezvous when BBLITE_MPI_SYNC=1.
+bool drainAllAndWait(int timeoutMs)
+{
+    {
+        std::lock_guard<std::mutex> lk(G->mtx);
+        for (auto& kv : G->byFinal)
+            enqueueLocked(kv.second);
+    }
+    const int spinMs = 10;
+    for (int spin = 0; spin < timeoutMs / spinMs; ++spin)
+    {
+        bool idle;
+        {
+            std::lock_guard<std::mutex> lk(G->mtx);
+            idle = G->queue.empty() && G->live.load() == 0;
+        }
+        if (idle)
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(spinMs));
+    }
+    fprintf(stderr, "bblite[%d]: WARNING commit barrier timed out after %d ms\n",
+            (int)getpid(), timeoutMs);
+    return false;
+}
+
+bool mpiSyncActive()
+{
+    return R && R->pmpiBarrier && G && G->cfg.enabled && G->cfg.mpiSync &&
+           !G->stop.load();
+}
+
+// ------------------------------------------------------------------ init ---
 void childAfterFork()
 {
     // Drain threads do not exist in the child: disable staging so the child
@@ -633,6 +725,19 @@ void initOnce()
         SYM(fopen64);
         SYM(fclose);
 #undef SYM
+        // MPI runtime present? Prefer the PMPI profiling entry points
+        // (MPICH family exports them); Open MPI's MPI_* are the base
+        // implementation and are safe to call from an interposer.
+        R->pmpiBarrier = dlsym(RTLD_NEXT, "PMPI_Barrier");
+        R->pmpiFileClose = dlsym(RTLD_NEXT, "PMPI_File_close");
+        R->pmpiFinalize = dlsym(RTLD_NEXT, "PMPI_Finalize");
+        if (!R->pmpiBarrier)
+            R->pmpiBarrier = dlsym(RTLD_NEXT, "MPI_Barrier");
+        if (!R->pmpiFileClose)
+            R->pmpiFileClose = dlsym(RTLD_NEXT, "MPI_File_close");
+        if (!R->pmpiFinalize)
+            R->pmpiFinalize = dlsym(RTLD_NEXT, "MPI_Finalize");
+        R->mpiCommIsPtr = dlsym(RTLD_DEFAULT, "ompi_mpi_comm_world") != nullptr;
 
         State* p = new State();
         // Publish G BEFORE any worker can observe it: threads started below
@@ -670,6 +775,8 @@ void initOnce()
             cfg.lanes = atoi(v);
         if (const char* v = getenv("BBLITE_VERBOSE"))
             cfg.verbose = atoi(v) != 0;
+        if (const char* v = getenv("BBLITE_MPI_SYNC"))
+            cfg.mpiSync = atoi(v) != 0;
         if (cfg.lanes < 1)
             cfg.lanes = 1;
         if (cfg.enabled && (cfg.store.empty() || cfg.stageDir.empty() || cfg.patterns.empty()))
@@ -697,29 +804,16 @@ __attribute__((constructor)) void bbliteCtor()
     initOnce();
 }
 
-// The commit barrier: job-step boundary == process boundary here (v0).
-// Everything still staged is drained before the process can disappear -
-// this is what makes restart correctness hold without any daemon.
+// The commit barrier: job-step boundary == process boundary in the base
+// design. Everything still staged is drained before the process can
+// disappear - this is what makes restart correctness hold without any
+// daemon. With BBLITE_MPI_SYNC=1 the same machinery additionally runs at
+// every MPI barrier / File_close / Finalize (see the MPI section above).
 __attribute__((destructor)) void bbliteDtor()
 {
     if (G == nullptr || !G->cfg.enabled)
         return;
-    {
-        std::lock_guard<std::mutex> lk(G->mtx);
-        for (auto& kv : G->byFinal)
-            enqueueLocked(kv.second);
-    }
-    for (int spin = 0; spin < 36000; ++spin) // up to 1 h: never exit undrained
-    {
-        bool idle;
-        {
-            std::lock_guard<std::mutex> lk(G->mtx);
-            idle = G->queue.empty() && G->live.load() == 0;
-        }
-        if (idle)
-            break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
+    drainAllAndWait(3600000); // up to 1 h: never exit undrained
     G->stop.store(true);
     G->cv.notify_all();
     for (auto& t : G->workers)
@@ -974,6 +1068,75 @@ int fclose(FILE* f)
     if (fcloseCommon(f, &rc))
         return rc;
     return R->fclose(f);
+}
+
+// -------------------------------------------------------------------- MPI ---
+// Interposed only if the process actually calls these MPI entry points.
+// With staging off or BBLITE_MPI_SYNC=0 they are a resolve-and-forward
+// passthrough; the app's MPI semantics are never changed by bblite.
+
+int MPI_Barrier(unsigned long long comm)
+{
+    initOnce();
+    if (!R->pmpiBarrier) // MPI arrived after our init (dlopen/mpi4py): retry
+        R->pmpiBarrier = dlsym(RTLD_NEXT, "PMPI_Barrier")
+                             ? dlsym(RTLD_NEXT, "PMPI_Barrier")
+                             : dlsym(RTLD_NEXT, "MPI_Barrier");
+    if (!R->pmpiBarrier)
+    {
+        fprintf(stderr, "bblite: FATAL: cannot resolve MPI barrier entry point\n");
+        _exit(127);
+    }
+    const int rc = realBarrier(comm); // writers have issued all their writes
+    if (rc == 0 && mpiSyncActive())
+    {
+        drainAllAndWait(3600000); // this rank's bytes durable on the store...
+        return realBarrier(comm); // ...then wait for every peer's drain
+    }
+    return rc;
+}
+
+int MPI_File_close(unsigned long long* fh)
+{
+    initOnce();
+    if (!R->pmpiFileClose)
+        R->pmpiFileClose = dlsym(RTLD_NEXT, "PMPI_File_close")
+                               ? dlsym(RTLD_NEXT, "PMPI_File_close")
+                               : dlsym(RTLD_NEXT, "MPI_File_close");
+    if (!R->pmpiFileClose)
+    {
+        fprintf(stderr, "bblite: FATAL: cannot resolve MPI_File_close\n");
+        _exit(127);
+    }
+    const int rc = reinterpret_cast<int (*)(void*)>(R->pmpiFileClose)(fh);
+    // Per-rank durability at close; CROSS-rank visibility still needs the
+    // next (interposed) MPI_Barrier, which checkpoint codes always have.
+    if (rc == 0 && mpiSyncActive())
+        drainAllAndWait(3600000);
+    return rc;
+}
+
+int MPI_Finalize(void)
+{
+    initOnce();
+    if (!R->pmpiFinalize)
+        R->pmpiFinalize = dlsym(RTLD_NEXT, "PMPI_Finalize")
+                              ? dlsym(RTLD_NEXT, "PMPI_Finalize")
+                              : dlsym(RTLD_NEXT, "MPI_Finalize");
+    if (R->pmpiFinalize && G && G->cfg.enabled && !G->stop.load())
+        drainAllAndWait(3600000); // while the runtime (and logging) is alive
+    return R->pmpiFinalize ? reinterpret_cast<int (*)(void)>(R->pmpiFinalize)() : 0;
+}
+
+// Public escape hatch for applications that can be linked against (or
+// dlsym'd from) the shim: make every staged byte durable on the store
+// before returning. This is the same barrier the destructor and the MPI
+// rendezvous use, usable from a signal-free, non-MPI context too.
+void bblite_commit_all(void)
+{
+    initOnce();
+    if (G && G->cfg.enabled && !G->stop.load())
+        drainAllAndWait(3600000);
 }
 
 } // extern "C"
