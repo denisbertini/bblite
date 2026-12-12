@@ -1,5 +1,7 @@
 # bblite — burst buffer, lite
 
+[![CI](https://github.com/denisbertini/bblite/actions/workflows/ci.yml/badge.svg)](https://github.com/denisbertini/bblite/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Daemonless, 100% user-space I/O staging that shields HPC simulations *and*
 the parallel filesystem from checkpoint jitter. `LD_PRELOAD` a single shared
 library; declared checkpoint files spill to a node-local staging tier at RAM
