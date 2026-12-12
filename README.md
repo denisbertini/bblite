@@ -18,13 +18,12 @@ your physics calculations continue.
 - **Works with your existing tools:** compatible with ADIOS2, HDF5,
   openPMD, MPI-IO, and standard C/Fortran file I/O.
 
-**Current status (v0.1):** correctness-tested for single-process and
-file-per-process MPI checkpoints on Linux (x86-64), under both MPI-IO
-engines (ROMIO and Open MPI's OMPIO). Multiple MPI ranks sharing one
-checkpoint file work on a single node (`BBLITE_LOGMODE=1`); multi-node
-shared files are the next milestone. Restart *reads* can also be served
-from the local buffer (`BBLITE_FETCH=1`). See
-[docs/ROADMAP.md](docs/ROADMAP.md) for milestones.
+**Current status (v0.1):** correctness-verified on Linux (x86-64) for
+single-process and file-per-process MPI checkpoints (under both MPI-IO
+engines, ROMIO and Open MPI's OMPIO), single-node shared checkpoint
+files (`BBLITE_LOGMODE=1`), and restart reads served from the local
+buffer (`BBLITE_FETCH=1`). Multi-node shared files are the next
+milestone. See [docs/ROADMAP.md](docs/ROADMAP.md) for milestones.
 
 ## Why do I need this? (Isn't Linux's caching enough?)
 
@@ -34,8 +33,7 @@ simulation stalls at the next MPI barrier, wasting expensive compute
 allocation.
 
 Linux already gives you a fast staging trick — it caches writes to the
-shared filesystem in RAM — but it hands control of that trick to the
-least informed party:
+shared filesystem in RAM — but it knows nothing about your simulation:
 
 1. **Sudden freezes:** the kernel decides on its own when to flush the
    RAM cache to disk — often freezing your simulation for minutes right
@@ -97,7 +95,7 @@ untouched. Unset `BBLITE` and everything is passthrough.
 
 Everything is controlled by environment variables (a dozen or so in
 total — the full table is in
-[the docs](https://denisbertini.github.io/bblite-docs/configuration.md/)):
+[the docs](https://denisbertini.github.io/bblite-docs/configuration/)):
 
 - **Target & buffer paths:** set `BBLITE_STORE` to your cluster folder
   and `BBLITE_STAGING_DIR` to a folder on the compute node's own disk
@@ -117,6 +115,10 @@ total — the full table is in
 - **MPI coordination:** `BBLITE_MPI_SYNC=1` makes background transfers
   finish at `MPI_File_close` and makes files visible to every rank at
   `MPI_Barrier` — the barrier your checkpoint code already has.
+- **Fast restarts:** `BBLITE_FETCH=1` pulls a checkpoint from shared
+  storage once per node into the buffer at restart-open; every rank on
+  that node then reads the local copy. Any hiccup falls back to the
+  shared filesystem — a read never fails because of the cache.
 
 ## Data safety & guarantees
 
