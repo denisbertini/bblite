@@ -6,10 +6,11 @@ bblite keeps your HPC simulations from freezing when writing large
 checkpoint files to a shared cluster filesystem (like Lustre).
 
 It works by intercepting your simulation's file-saving calls, quickly
-dumping the data into a fast node-local buffer you point it at — a RAM
-disk like `/dev/shm` is the intended target and all our numbers assume
-it — and then quietly copying it to the shared storage in the background
-while your physics calculations continue.
+dumping the data into a fast node-local buffer you point it at — your
+compute node's own disk is the normal choice (`/tmp` on most machines),
+a RAM disk like `/dev/shm` works too once you set a memory budget — and
+then quietly copying it to the shared storage in the background while
+your physics calculations continue.
 
 - **Zero code changes:** you do not need to edit or recompile your solver.
 - **No admin privileges needed:** runs entirely in user space — no root
@@ -22,31 +23,45 @@ file-per-process MPI checkpoints on Linux (x86-64), under both MPI-IO
 engines (ROMIO and Open MPI's OMPIO). Multiple MPI ranks sharing one
 checkpoint file work on a single node (`BBLITE_LOGMODE=1`); multi-node
 shared files are the next milestone. Restart *reads* can also be served
-from the local RAM buffer (`BBLITE_FETCH=1`). See
+from the local buffer (`BBLITE_FETCH=1`). See
 [docs/ROADMAP.md](docs/ROADMAP.md) for milestones.
 
-## Why do I need this? (Isn't Linux RAM caching enough?)
+## Why do I need this? (Isn't Linux's caching enough?)
 
 When hundreds of GPU or CPU nodes try to save massive checkpoint files
 to Lustre at the exact same time, network traffic jams occur. Your
 simulation stalls at the next MPI barrier, wasting expensive compute
 allocation.
 
-While Linux normally caches writes in RAM automatically, the operating
-system is unpredictable:
+Linux already gives you a fast staging trick — it caches writes to the
+shared filesystem in RAM — but it hands control of that trick to the
+least informed party:
 
-1. **Sudden freezes:** the Linux kernel decides on its own when to flush
-   RAM to disk — often freezing your simulation for minutes right in the
-   middle of a critical calculation. bblite drains data at a steady,
-   predictable pace so your solver keeps moving.
-2. **Cleaner file creation:** instead of hammering the shared filesystem
-   with thousands of tiny file updates, bblite writes each checkpoint
-   cleanly in the background and makes it appear all at once when
-   finished (so a crash can never leave a half-written checkpoint).
-3. **RAM over local NVMe:** bblite prioritizes node-local RAM
-   (`/dev/shm`). Local NVMe drives often slow down dramatically once
-   their internal cache fills up (measured ~2 GiB/s → ~0.35 GiB/s on a
-   reference node), whereas RAM stays consistently fast.
+1. **Sudden freezes:** the kernel decides on its own when to flush the
+   RAM cache to disk — often freezing your simulation for minutes right
+   in the middle of a critical calculation, and hammering the shared
+   filesystem with thousands of tiny fragmentary updates when it does.
+   bblite takes the same trick and governs it: one steady, predictable
+   background copy per checkpoint, which appears on the shared
+   filesystem complete or not at all (so a crash can never leave a
+   half-written checkpoint).
+2. **Your local disk is not a cache — until someone governs it:** Linux
+   does *not* cache writes to a node's own NVMe; a checkpoint written
+   there hits the raw device, including its write cliff — the internal
+   drive cache fills up and speed collapses (measured ~2 GiB/s →
+   ~0.35 GiB/s sustained on a reference node: Lustre speed, mid-write,
+   at the worst possible moment). bblite turns the local disk into a
+   real cache: absorb the burst once, schedule the drain at the speed
+   your hardware can actually sustain (`BBLITE_PROBE=1` measures it),
+   and cap the buffer so a full tier means a slower job — never a dead
+   one.
+3. **RAM or NVMe is your choice, and it stops mattering:** whichever
+   medium you point the buffer at, you get the same drain scheduling,
+   the same atomic-publish semantics, and the same hard capacity guard
+   (an unbounded RAM buffer is how burst buffers OOM-kill jobs; bblite
+   reads your job's actual memory limit and refuses to be the cause).
+   The roadmap's tier work automates the choice itself: RAM absorbs,
+   NVMe overflows, the store waits.
 
 ## Quick start
 
@@ -69,7 +84,7 @@ checkpoints and where to put them, then launch your job with
 ```bash
 export BBLITE=1
 export BBLITE_STORE=/scratch/user/run_data        # the slow, shared output dir
-export BBLITE_STAGING_DIR=/dev/shm/my_buffer      # the fast, node-local buffer
+export BBLITE_STAGING_DIR=/tmp/bblite_buffer      # a node-local folder (own disk, or RAM with a budget)
 export BBLITE_PATTERN="state_* dump_*"            # which files are checkpoints
 LD_PRELOAD=$PWD/libbblite.so mpirun -np 256 ./physics_sim
 ```
@@ -85,17 +100,20 @@ total — the full table is in
 [the docs](https://denisbertini.github.io/bblite-docs/configuration.md/)):
 
 - **Target & buffer paths:** set `BBLITE_STORE` to your cluster folder
-  and `BBLITE_STAGING_DIR` to the buffer directory — use node-local RAM
-  (`/dev/shm`), which is the only tier bblite implements today (an
-  NVMe overflow tier is roadmap work, not shipped). Then switch on with
-  `BBLITE=1`.
+  and `BBLITE_STAGING_DIR` to a folder on the compute node's own disk
+  (`/tmp` is usually it — same advice bbstage gives; check with `df`
+  whether yours is disk or RAM). A RAM folder (`/dev/shm`) is the
+  faster absorber — use it with `BBLITE_STAGE_MAX_BYTES` set, since
+  RAM buffers are charged to your job's memory. Single tier today;
+  automatic RAM→NVMe tiering is roadmap work.
 - **File matching:** `BBLITE_PATTERN` with standard wildcards catches
   only your heavy checkpoint files and ignores small text logs.
-- **Drain speed & memory limits:** four background threads copy data out
+- **Drain speed & capacity limits:** four background threads copy data out
   by default (~0.4 GiB/s per stream on the reference Lustre system —
-  your store may differ; `BBLITE_PROBE=1` measures it), and new
-  checkpoints pause briefly if the buffer hits 80% full, so your node
-  never runs out of RAM.
+  your store may differ; `BBLITE_PROBE=1` measures it). If the buffer
+  hits its limit (80% full, or your job's memory budget), new
+  checkpoints go directly to the shared filesystem — the plain,
+  unprotected path — so pressure makes a job slower, never crashed.
 - **MPI coordination:** `BBLITE_MPI_SYNC=1` makes background transfers
   finish at `MPI_File_close` and makes files visible to every rank at
   `MPI_Barrier` — the barrier your checkpoint code already has.
@@ -113,7 +131,8 @@ total — the full table is in
   wrote gets the fast local copy.
 - **Read snapshots:** with `BBLITE_FETCH=1`, reading a published
   checkpoint (e.g. at restart) pulls it once per node into the local
-  buffer; every rank then reads at RAM speed. A fetch hiccup never fails
+  buffer; every rank then reads at local-buffer speed (RAM speed on a
+  RAM tier). A fetch hiccup never fails
   a read — it falls back to the shared filesystem.
 - **Cross-node rule:** another node reads a checkpoint after the writer
   exited, called `fsync`, or passed the sync barrier — never mid-copy.
