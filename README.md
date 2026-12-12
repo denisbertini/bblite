@@ -6,8 +6,9 @@ bblite keeps your HPC simulations from freezing when writing large
 checkpoint files to a shared cluster filesystem (like Lustre).
 
 It works by intercepting your simulation's file-saving calls, quickly
-dumping the data into your compute node's fast local RAM (`/dev/shm`),
-and then quietly copying it to the shared storage in the background
+dumping the data into a fast node-local buffer you point it at — a RAM
+disk like `/dev/shm` is the intended target and all our numbers assume
+it — and then quietly copying it to the shared storage in the background
 while your physics calculations continue.
 
 - **Zero code changes:** you do not need to edit or recompile your solver.
@@ -84,8 +85,10 @@ total — the full table is in
 [the docs](https://denisbertini.github.io/bblite-docs/configuration.md/)):
 
 - **Target & buffer paths:** set `BBLITE_STORE` to your cluster folder
-  and `BBLITE_STAGING_DIR` to fast node memory (`/dev/shm`), then switch
-  on with `BBLITE=1`.
+  and `BBLITE_STAGING_DIR` to the buffer directory — use node-local RAM
+  (`/dev/shm`), which is the only tier bblite implements today (an
+  NVMe overflow tier is roadmap work, not shipped). Then switch on with
+  `BBLITE=1`.
 - **File matching:** `BBLITE_PATTERN` with standard wildcards catches
   only your heavy checkpoint files and ignores small text logs.
 - **Drain speed & memory limits:** four background threads copy data out
