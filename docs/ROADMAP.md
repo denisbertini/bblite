@@ -78,6 +78,11 @@ Exit gate:
    openmpi runners), failure logs published as issues.
 
 ### v2 — "shared files across ranks" (the crux; goal: main-conference paper)
+**Prototype landed** (`BBLITE_LOGMODE=1`, see decision log): per-writer
+sparse parts + extent-overlay merge + O_EXCL winner marker, gate-tested
+single-node (sharedgate log-mode np=2/4 green). What remains for v2 done:
+multi-node part discovery + merge-owner election, and the §6.2 matrix with
+shared files at scale.
 The design decision v0 defers honestly (cross-node rule). Note the
 `sharedgate` already proves the SAME-NODE shared-file case (shared staging
 inode + full-image publish converges); what v2 must deliver is the
@@ -226,6 +231,17 @@ to the README with a *reason*, never silently skipped.
   checkpoints must fail visibly at the scheduler level; continuing would
   hand the restart path stale data, which is the one sin this design
   never commits.
-* 2026-12: v2 will be log-structured staging + barrier-annotated merge,
-  not distributed locks; merging belongs in the drain, the only component
-  already built for sequential bulk traffic.
+* 2026-12: v2 is per-writer SPARSE part-files + extent-overlay merge at
+  the commit rendezvous (`BBLITE_LOGMODE=1`), not (offset,len) record
+  logs and not distributed locks. Record logs would be corrupted by
+  PLT-bypassing writers (measured on Intel MPI); a real fd at real
+  offsets is interception-independent and gives read-your-writes free.
+  Winner election via O_EXCL generation marker on the staging tier;
+  losers' commit is a no-op success; reads after a merged generation
+  pass through to the store image. Prototype gate-tested single-node
+  (sharedgate np=2/4 with BBLITE_LOGMODE=1); multi-node winner election
+  and part discovery over a shared channel is the cluster work package.
+* 2026-12: slot reuse of an unpublished slot discards loudly (WARNING)
+  and tombstones the old version so its queued drain cannot retroactively
+  fail the run (found by CI: the discarded entry retried forever on
+  intentionally-lost data).

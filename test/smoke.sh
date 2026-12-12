@@ -122,4 +122,12 @@ for i in 0000 0001; do
     [ -f "$STORE/chkpt_heal_$i" ]                  || fail "transient: healed file $i missing"
 done
 
+# 16. log mode (v2 prototype, single process): sparse part + merge at the
+#     commit barrier publishes the image; unlink sweeps parts and marker
+BBLITE_LOGMODE=1 $P ./writer plain "$STORE/chkpt_logm" 4
+./writer verify "$STORE/chkpt_logm" 4 >/dev/null  || fail "logmode: merged image wrong"
+BBLITE_LOGMODE=1 $P ./writer vanish "$STORE/chkpt_loggone" 2
+[ ! -e "$STORE/chkpt_loggone" ]                    || fail "logmode: vanished file resurrected"
+[ -z "$(find "$STAGE" -name '*.bblite-part.*' -print -quit)" ] || fail "logmode: parts leaked"
+
 echo "SMOKE OK"

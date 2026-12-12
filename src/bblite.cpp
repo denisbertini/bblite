@@ -53,6 +53,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <dirent.h>
 
 #include <algorithm>
 #include <atomic>
@@ -93,6 +94,10 @@ struct RealApi {
     FILE* (*fopen)(const char*, const char*);
     FILE* (*fopen64)(const char*, const char*);
     int (*fclose)(FILE*);
+    int (*ftruncate)(int, off_t);
+    DIR* (*opendir)(const char*);
+    struct dirent* (*readdir)(DIR*);
+    int (*closedir)(DIR*);
     // MPI entry points, resolved only when an MPI library is present.
     // The PMPI_* profiling entry points when exported (MPICH family),
     // otherwise the real MPI_* (Open MPI: MPI_* IS the profiling base).
@@ -115,6 +120,7 @@ struct Config {
     bool mpiSync = false;                 // PMPI rendezvous interpose (v1)
     std::string statsPath;                // BBLITE_STATS: dump <path>.<pid>.json at exit
     int retryLimit = 8;                   // failed-drain retries per file before permanent
+    bool logMode = false;                 // BBLITE_LOGMODE: per-writer sparse parts + merge
 };
 
 // Observable decisions: the envelope is the product, so every one of them
@@ -143,9 +149,25 @@ struct Entry {
 };
 using EntryPtr = std::shared_ptr<Entry>;
 
+// v2 prototype per-writer staging unit (see State::logFdMap comment).
+struct LogEnt {
+    std::string finalPath;                // logical file on the store
+    std::string partPath;                 // this process's sparse part file
+    int partFd = -1;                      // private fd (kept past app-close)
+};
+using LogEntPtr = std::shared_ptr<LogEnt>;
+
 struct State {
     Config cfg;
     Counters cnt;
+    // ---- v2 prototype: multi-writer sparse parts (BBLITE_LOGMODE=1) ----
+    // Each process writes its OWN sparse part-file at NATIVE offsets, so
+    // every byte path works (PLT calls, versioned-libc calls, aio, mmap):
+    // the fd-inode trick again, no record format that a bypassing writer
+    // could corrupt. The commit rendezvous merges all parts of one logical
+    // file into the published image. See mergeAllLogs().
+    std::unordered_map<int, LogEntPtr> logFdMap;                       // app fd
+    std::unordered_map<std::string, std::vector<LogEntPtr>> logByFinal;
     std::mutex mtx;                       // guards everything below
     std::condition_variable cv;
     std::deque<EntryPtr> queue;
@@ -489,6 +511,243 @@ void workerLoop()
     }
 }
 
+// ------------------------------------------------- v2: per-writer parts ---
+// BBLITE_LOGMODE=1 (see State comment): per-writer SPARSE part files at
+// native offsets + extent-overlay merge at the commit rendezvous.
+//
+// Why sparse parts and not (offset,len) record logs: ROMIO-style writers
+// may bypass the PLT (measured on Intel MPI); a record format would be
+// corrupted by such writes, while a real fd at real offsets is
+// interception-independent. Record logs also force read-modify machinery
+// for the app-visible file view; sparse parts give read-your-writes for
+// free.
+//
+// Scope, stated honestly: SINGLE-NODE complete. The generation marker and
+// part discovery are node-local; multi-node needs merge-owner election and
+// part discovery over a shared channel (the v2 cluster work package).
+std::string logSuffixPath(const std::string& abs, const char* suffix)
+{
+    return G->cfg.stageDir + abs.substr(G->cfg.store.size()) + suffix;
+}
+
+int openLogCommon(const std::string& abs, int flags, mode_t mode)
+{
+    if ((flags & O_ACCMODE) == O_RDONLY)
+    {
+        struct stat ms;
+        if (R->stat(logSuffixPath(abs, ".bblite-merged").c_str(), &ms) == 0)
+            return -1; // generation already merged: the store has the image
+        std::lock_guard<std::mutex> lk(G->mtx);
+        auto it = G->logByFinal.find(abs);
+        if (it == G->logByFinal.end() || it->second.empty())
+            return -1; // nothing of ours staged: the real store open is right
+        return R->open(it->second.back()->partPath.c_str(), O_RDONLY, 0);
+    }
+    const std::string partPath =
+        logSuffixPath(abs, (".bblite-part." + std::to_string((int)getpid())).c_str());
+    const size_t slash = partPath.rfind('/');
+    if (slash != std::string::npos && mkdirP(partPath.substr(0, slash)) != 0)
+        return -1;
+    if (flags & O_TRUNC)
+    {
+        // new generation for THIS writer: drop own stale part and the
+        // merged-generation marker (other parts are consumed by next merge)
+        R->unlink(partPath.c_str());
+        R->unlink(logSuffixPath(abs, ".bblite-merged").c_str());
+    }
+    const int pfd = R->open(partPath.c_str(), O_RDWR | O_CREAT, mode ? mode : 0644);
+    if (pfd < 0)
+        return -1;
+    const int fd = R->dup(pfd); // app fd = dup: writes need NO interposition
+    if (fd < 0)
+    {
+        R->close(pfd);
+        return -1;
+    }
+    LogEntPtr le = std::make_shared<LogEnt>();
+    le->finalPath = abs;
+    le->partPath = partPath;
+    le->partFd = pfd;
+    std::lock_guard<std::mutex> lk(G->mtx);
+    G->logFdMap[fd] = le;
+    G->logByFinal[abs].push_back(le);
+    logMsg("log-mode staged %s -> %s\n", abs.c_str(), partPath.c_str());
+    return fd;
+}
+
+// Merge this process's known logical files. First process to create the
+// O_EXCL generation marker becomes merge winner; everyone else's commit
+// is a no-op success (the winner published the complete image). Extents
+// (SEEK_DATA/SEEK_HOLE) are overlaid in sorted part-name order, so later
+// pids win on overlaps (undefined in MPI terms anyway).
+bool mergeAllLogs()
+{
+    std::vector<std::string> finals;
+    {
+        std::lock_guard<std::mutex> lk(G->mtx);
+        for (auto& kv : G->logByFinal)
+            finals.push_back(kv.first);
+    }
+    if (finals.empty())
+        return true;
+    bool allOk = true;
+    static const size_t CHUNK = 8u << 20;
+    std::vector<char> buf(CHUNK);
+    for (const std::string& abs : finals)
+    {
+        const std::string marker = logSuffixPath(abs, ".bblite-merged");
+        const int mk = R->open(marker.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+        if (mk < 0)
+        {
+            if (errno != EEXIST)
+            {
+                allOk = false;
+                fprintf(stderr, "bblite[%d]: cannot create merge marker %s (%s)\n",
+                        (int)getpid(), marker.c_str(), strerror(errno));
+            }
+            continue; // EEXIST: another process won this generation
+        }
+        R->close(mk);
+
+        std::string ownPart, pdir;
+        {
+            std::lock_guard<std::mutex> lk(G->mtx);
+            auto it = G->logByFinal.find(abs);
+            ownPart = it->second.back()->partPath;
+        }
+        const size_t bslash = ownPart.rfind('/');
+        pdir = ownPart.substr(0, bslash);
+        const std::string ownBase = ownPart.substr(bslash + 1);
+        const std::string pfx = ownBase.substr(0, ownBase.find(".bblite-part.")) + ".bblite-part.";
+        std::vector<std::string> parts;
+        if (DIR* dirp = R->opendir(pdir.c_str()))
+        {
+            for (struct dirent* de = R->readdir(dirp); de; de = R->readdir(dirp))
+            {
+                const std::string n = de->d_name;
+                if (n.size() > pfx.size() && n.compare(0, pfx.size(), pfx) == 0)
+                    parts.push_back(pdir + "/" + n);
+            }
+            R->closedir(dirp);
+        }
+        std::sort(parts.begin(), parts.end());
+
+        char tmp[PATH_MAX];
+        snprintf(tmp, sizeof tmp, "%s.bblite-tmp.%d.%llu", abs.c_str(), (int)getpid(),
+                 (unsigned long long)G->seq.fetch_add(1));
+        const size_t slash = abs.rfind('/');
+        if (slash != std::string::npos)
+            mkdirP(abs.substr(0, slash));
+        const int out = R->open(tmp, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (out < 0)
+        {
+            R->unlink(marker.c_str());
+            allOk = false;
+            continue;
+        }
+        uint64_t maxEnd = 0;
+        bool ok = true;
+        for (const std::string& p : parts)
+        {
+            const int pfd = R->open(p.c_str(), O_RDONLY, 0);
+            if (pfd < 0)
+                continue;
+            struct stat pst;
+            if (R->fstat(pfd, &pst) != 0)
+            {
+                R->close(pfd);
+                continue;
+            }
+            if ((uint64_t)pst.st_size > maxEnd)
+                maxEnd = (uint64_t)pst.st_size;
+            off_t pos = 0;
+            while (pos < pst.st_size && ok)
+            {
+                off_t d = R->lseek(pfd, pos, SEEK_DATA);
+                if (d < 0 || d >= pst.st_size)
+                {
+                    if (errno == EINVAL)
+                        d = pos; // fs without seek holes: treat remainder as data
+                    else
+                        break; // ENXIO: no more data
+                }
+                off_t h = R->lseek(pfd, d, SEEK_HOLE);
+                if (h <= d || h > pst.st_size)
+                    h = pst.st_size;
+                off_t o = d, left = h - d;
+                while (left > 0 && ok)
+                {
+                    const size_t want = (size_t)std::min<uint64_t>(CHUNK, (uint64_t)left);
+                    const ssize_t got = R->pread(pfd, buf.data(), want, o);
+                    if (got <= 0)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    ssize_t put = 0;
+                    while (put < got)
+                    {
+                        const ssize_t w = R->pwrite(out, buf.data() + put, (size_t)(got - put),
+                                                    o + put);
+                        if (w <= 0)
+                            break;
+                        put += w;
+                    }
+                    if (put < got)
+                        ok = false;
+                    o += got;
+                    left -= got;
+                }
+                pos = h;
+            }
+            R->close(pfd);
+            if (!ok)
+                break;
+        }
+        if (ok && maxEnd && R->ftruncate(out, (off_t)maxEnd) != 0)
+            ok = false;
+        if (ok && R->fdatasync(out) != 0)
+            ok = false;
+        R->close(out);
+        if (ok && R->rename(tmp, abs.c_str()) != 0)
+            ok = false;
+        if (ok)
+            fsyncDirOf(abs);
+        if (!ok)
+        {
+            R->unlink(tmp);
+            R->unlink(marker.c_str()); // let the next commit retry this generation
+            fprintf(stderr, "bblite[%d]: merge of %s failed (%s)\n", (int)getpid(),
+                    abs.c_str(), strerror(errno));
+            allOk = false;
+            continue;
+        }
+        for (const std::string& p : parts)
+            R->unlink(p.c_str());
+        {
+            std::lock_guard<std::mutex> lk(G->mtx);
+            auto it = G->logByFinal.find(abs);
+            if (it != G->logByFinal.end())
+            {
+                for (auto& le : it->second)
+                    if (le->partFd >= 0)
+                    {
+                        R->close(le->partFd);
+                        le->partFd = -1;
+                    }
+                G->logByFinal.erase(it);
+            }
+            for (auto mit = G->logFdMap.begin(); mit != G->logFdMap.end();)
+                if (mit->second->finalPath == abs)
+                    mit = G->logFdMap.erase(mit);
+                else
+                    ++mit;
+        }
+        logMsg("merged %zu parts -> %s\n", parts.size(), abs.c_str());
+    }
+    return allOk;
+}
+
 // ---------------------------------------------------------------- open path ---
 EntryPtr findEntry(int fd)
 {
@@ -530,6 +789,8 @@ int openCommon(int dirfd, const char* path, int flags, mode_t mode)
                     (int)getpid(), abs.c_str());
         flags &= ~O_DIRECT;
     }
+    if (G->cfg.logMode)
+        return openLogCommon(abs, flags, mode);
 
     // read-only open of a not-yet-drained staged file: serve from staging.
     if ((flags & O_ACCMODE) == O_RDONLY)
@@ -558,10 +819,16 @@ int openCommon(int dirfd, const char* path, int flags, mode_t mode)
         {
             // checkpoint slot reused: finish the old version first, then reset
             if (!drainEntry(*e) && !e->permFailed)
+            {
                 fprintf(stderr,
                         "bblite[%d]: WARNING slot reuse of %s: previous version was "
                         "NOT published (store unavailable) and is discarded\n",
                         (int)getpid(), abs.c_str());
+                // The discarded version must not haunt the queue: tombstone
+                // it so any already-queued drain reference completes as a
+                // no-op instead of failing the run forever on lost data.
+                e->tombstone = true;
+            }
             if (e->stageFd >= 0)
             {
                 R->close(e->stageFd);
@@ -627,6 +894,18 @@ int closeCommon(int fd, bool skipRealClose = false)
     if (!G->cfg.enabled)
         return 0;
     std::lock_guard<std::mutex> lk(G->mtx);
+    {
+        auto lit = G->logFdMap.find(fd);
+        if (lit != G->logFdMap.end())
+        {
+            // log mode: the private part fd stays open for the merge; the
+            // app-visible dup is what we forget and close here.
+            G->logFdMap.erase(lit);
+            if (!skipRealClose)
+                R->close(fd);
+            return 1;
+        }
+    }
     auto it = G->fdMap.find(fd);
     if (it == G->fdMap.end())
         return 0;
@@ -656,6 +935,19 @@ int closeCommon(int fd, bool skipRealClose = false)
 
 bool syncEntry(int fd, int* status)
 {
+    {
+        std::lock_guard<std::mutex> lk(G->mtx);
+        auto lit = G->logFdMap.find(fd);
+        if (lit != G->logFdMap.end())
+        {
+            // log mode: fsync = MY contribution durable on the staging tier;
+            // the merged object reaches the store at the commit rendezvous.
+            *status = R->fdatasync(lit->second->partFd);
+            if (*status != 0)
+                errno = EIO;
+            return true;
+        }
+    }
     EntryPtr e = findEntry(fd);
     if (!e)
         return false;
@@ -743,6 +1035,7 @@ int realBarrier(unsigned long long comm)
 bool drainAllAndWait(int timeoutMs)
 {
     G->cnt.commitBarriers.fetch_add(1);
+    const bool merged = mergeAllLogs(); // log-mode generations complete here
     {
         std::lock_guard<std::mutex> lk(G->mtx);
         for (auto& kv : G->byFinal)
@@ -758,7 +1051,7 @@ bool drainAllAndWait(int timeoutMs)
             idle = G->queue.empty() && G->live.load() == 0;
         }
         if (idle)
-            return G->permFailed.load() == 0;
+            return merged && G->permFailed.load() == 0;
         std::this_thread::sleep_for(std::chrono::milliseconds(spinMs));
     }
     fprintf(stderr, "bblite[%d]: WARNING commit barrier timed out after %d ms\n",
@@ -870,6 +1163,10 @@ void initOnce()
         SYM(fopen);
         SYM(fopen64);
         SYM(fclose);
+        SYM(ftruncate);
+        SYM(opendir);
+        SYM(readdir);
+        SYM(closedir);
 #undef SYM
         // MPI runtime present? Prefer the PMPI profiling entry points
         // (MPICH family exports them); Open MPI's MPI_* are the base
@@ -927,6 +1224,8 @@ void initOnce()
             cfg.statsPath = v;
         if (const char* v = getenv("BBLITE_RETRY_LIMIT"))
             cfg.retryLimit = atoi(v);
+        if (const char* v = getenv("BBLITE_LOGMODE"))
+            cfg.logMode = atoi(v) != 0;
         if (cfg.retryLimit < 0)
             cfg.retryLimit = 0;
         if (cfg.lanes < 1)
@@ -1123,6 +1422,29 @@ int unlink(const char* path)
     if (underStore(abs))
     {
         std::lock_guard<std::mutex> lk(G->mtx);
+        auto logIt = G->logByFinal.find(abs);
+        if (logIt != G->logByFinal.end())
+        {
+            for (auto& le : logIt->second)
+            {
+                if (le->partFd >= 0)
+                {
+                    R->close(le->partFd);
+                    le->partFd = -1;
+                }
+                R->unlink(le->partPath.c_str());
+            }
+            G->logByFinal.erase(logIt);
+            for (auto mit = G->logFdMap.begin(); mit != G->logFdMap.end();)
+                if (mit->second->finalPath == abs)
+                    mit = G->logFdMap.erase(mit);
+                else
+                    ++mit;
+            R->unlink(logSuffixPath(abs, ".bblite-merged").c_str());
+            if (R->unlink(abs.c_str()) != 0 && errno != ENOENT)
+                return -1;
+            return 0;
+        }
         auto it = G->byFinal.find(abs);
         if (it != G->byFinal.end())
         {
@@ -1197,6 +1519,10 @@ int stat(const char* path, struct stat* stbuf)
     if (underStore(abs))
     {
         std::lock_guard<std::mutex> lk(G->mtx);
+        auto lit = G->logByFinal.find(abs);
+        if (lit != G->logByFinal.end() && !lit->second.empty() &&
+            lit->second.back()->partFd >= 0)
+            return R->fstat(lit->second.back()->partFd, stbuf);
         auto it = G->byFinal.find(abs);
         if (it != G->byFinal.end() && it->second->stageFd >= 0)
             return R->fstat(it->second->stageFd, stbuf);

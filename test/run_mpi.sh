@@ -21,20 +21,23 @@ export BBLITE=1 BBLITE_STORE="$STORE" BBLITE_STAGING_DIR="$STAGE" \
 export LD_PRELOAD=$PWD/libbblite.so
 
 # propagate LD_PRELOAD explicitly across launcher boundaries (flags differ)
-run_gate() {  # $1 = gate binary; fresh store per gate keeps assertions clean
-    local OUT=$ROOT/out.$1
+run_gate() {  # $1 = gate binary, $2 = BBLITE_LOGMODE (0/1); fresh env per gate
+    local BIN=$1 MODE=${2:-0}
+    local OUT=$ROOT/out.$BIN.$MODE
+    export BBLITE_LOGMODE=$MODE
     if mpirun --version 2>&1 | grep -qi 'open rtem\|openmpi'; then
         mpirun -np "$NP" -x BBLITE -x BBLITE_STORE -x BBLITE_STAGING_DIR \
             -x BBLITE_PATTERN -x BBLITE_DRAIN_LANES -x BBLITE_MPI_SYNC \
-            -x LD_PRELOAD ./"$1" >"$OUT" 2>&1 || true
+            -x BBLITE_LOGMODE -x LD_PRELOAD ./"$BIN" >"$OUT" 2>&1 || true
     else
         # MPICH / Intel MPI: environment is inherited; -genv for the critical one
-        mpirun -np "$NP" -genv LD_PRELOAD "$PWD/libbblite.so" ./"$1" >"$OUT" 2>&1 \
-          || mpirun -np "$NP" ./"$1" >"$OUT" 2>&1 || true
+        mpirun -np "$NP" -genv LD_PRELOAD "$PWD/libbblite.so" ./"$BIN" >"$OUT" 2>&1 \
+          || mpirun -np "$NP" ./"$BIN" >"$OUT" 2>&1 || true
     fi
     cat "$OUT"
-    grep -q "${1^^} OK" "$OUT" || { echo "$1 FAIL" >&2; exit 1; }
-    echo "$1 OK (np=$NP)"
+    grep -q "${BIN^^} OK" "$OUT" || { echo "$BIN (logmode=$MODE) FAIL" >&2; exit 1; }
+    echo "$BIN OK (np=$NP, logmode=$MODE)"
 }
-run_gate mpigate
-run_gate sharedgate
+run_gate mpigate 0
+run_gate sharedgate 0
+run_gate sharedgate 1   # per-writer sparse parts + extent-overlay merge (v2)
