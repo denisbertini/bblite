@@ -18,14 +18,14 @@ tier and draining them, paced and governed, to a pluggable store.
 The publishable intersection (as of the 2025 prior-art scan; verify at
 submission time — the field moves):
 
-| property | UnifyFS | IOFive | BBView | IronHide | LibCOS | **bblite** |
-|---|---|---|---|---|---|---|
-| daemonless (no per-node server, no job prologue) | ✗ | ✗ | ✗ | partial | — | ✓ |
-| runs unprivileged, container-safe | partial | partial | ✗ | ✓ | ✓ | ✓ |
-| staging tier + governed async drain | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ |
-| drain target = pluggable user-space store (XRootD/eos/S3) | ✗ | ✗ | ✗ | ✗ | S3-only, no staging | ✓ (v3) |
-| explicit commit semantics (fsync / barrier / exit) | commit | weak | close-based | — | ✗ | ✓ (v1) |
-| motivated by kernel-client ops/security, not only bandwidth | ✗ | ✗ | ✗ | ✗ | partial | ✓ |
+| property | UnifyFS | IOFive | GekkoFS | BBView | IronHide | LibCOS | **bblite** |
+|---|---|---|---|---|---|---|---|
+| daemonless (no per-node server, no job prologue) | ✗ | ✗ | ✗ (gekko-mond/sd via prologue) | ✗ | partial | — | ✓ |
+| runs unprivileged, container-safe | partial | partial | partial (user daemons, but prologue + PMem/DAX setup) | ✗ | ✓ | ✓ | ✓ |
+| staging tier + governed async drain to a **durable** store | ✓ | ✓ | ✗ **volatile by design** (DRAM/PMem, destroyed at job end) | ✓ | ✗ | ✗ | ✓ |
+| drain target = pluggable user-space store (XRootD/eos/S3) | ✗ | ✗ | ✗ | ✗ | ✗ | S3-only, no staging | ✓ (v3) |
+| explicit commit semantics (fsync / barrier / exit) | commit | weak | close-to-open only (no durability to promise) | close-based | — | ✗ | ✓ (v1) |
+| motivated by kernel-client ops/security, not only bandwidth | ✗ | ✗ | ✗ | ✗ | ✗ | partial | ✓ |
 
 If a competitor ships the third row with the fourth, the claim narrows to
 "daemonless + explicit semantics" — still defensible, but weaker. This is
@@ -203,8 +203,11 @@ IronHide (metadata-only staging), Buffer (Azure), LibCOS (HPDC'23 PMPI→S3
 maps), ThemisIO (SC'23 BB sharing policy), DAOS (the new-stack answer),
 page cache + dirty-ratio tuning (the implicit baseline). Vendor BBs
 (DDN LDMA, WEKA, VAST) as commercial context. Our stance: cite all,
-measure against UnifyFS + IOFive + raw page cache, position against BBView
-for the MPI-IO case.
+measure against UnifyFS + IOFive + raw page cache (and GekkoFS where a
+scratch-data baseline is fair), position against BBView for the MPI-IO
+case and against GekkoFS on the durability axis (temporary RAM filesystem
+vs. relay-to-durable-store — different products, and the comparison must
+say so).
 
 ## 5. Threats and mitigations
 
