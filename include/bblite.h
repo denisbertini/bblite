@@ -1,4 +1,4 @@
-/* bblite.h - public API of the bblite staging shim (MIT, see LICENSE).
+/* bblite.h - public API of the bblite staging shim (GPL-3.0-or-later, see LICENSE).
  *
  * LD_PRELOAD users never include this file; it exists for applications or
  * runtime libraries that want explicit commit control beyond the automatic

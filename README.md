@@ -1,6 +1,6 @@
 # bblite — A Lightweight Burst Buffer for Physics Simulations
 
-[![Docs](https://img.shields.io/badge/docs-bblite--docs-blue)](https://denisbertini.github.io/bblite-docs/) [![CI](https://github.com/denisbertini/bblite/actions/workflows/ci.yml/badge.svg)](https://github.com/denisbertini/bblite/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Docs](https://img.shields.io/badge/docs-bblite--docs-blue)](https://denisbertini.github.io/bblite-docs/) [![CI](https://github.com/denisbertini/bblite/actions/workflows/ci.yml/badge.svg)](https://github.com/denisbertini/bblite/actions/workflows/ci.yml) [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 
 bblite keeps your HPC simulations from freezing when writing large
 checkpoint files to a shared cluster filesystem (like Lustre).

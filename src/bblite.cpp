@@ -37,7 +37,14 @@
 // non-trivial state allocated inside a first-use function-local static
 // (magic static = runtime init, thread-safe, immune to init-order).
 //
-// SPDX-License-Identifier: MIT
+// bblite - daemonless user-space burst buffer for HPC checkpoints
+// Copyright (C) 2026 The bblite contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by the
+// Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See LICENSE, or <https://www.gnu.org/licenses/>.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
