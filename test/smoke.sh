@@ -139,4 +139,62 @@ for i in 0000 0001; do
     [ -f "$STORE/chkpt_probe_$i" ]                 || fail "probe: checkpoint $i missing"
 done
 
+# 18. fetch (R1 read snapshot): bytes exact through a node-local snapshot,
+#     one fetch per generation, reopen hits, unlink kills the snapshot
+#     (no resurrection), a rewrite refetches the new generation
+BBLITE=0 $P ./writer plain "$STORE/chkpt_fetch" 4      # generation lands straight on the store
+rm -f "$ROOT"/fstats.*.json
+BBLITE_FETCH=1 BBLITE_STATS="$ROOT/fstats" $P ./writer verify "$STORE/chkpt_fetch" 4 \
+    || fail "fetch: verify through snapshot failed"
+BBLITE_FETCH=1 BBLITE_STATS="$ROOT/fstats" $P ./writer verify "$STORE/chkpt_fetch" 4 \
+    || fail "fetch: snapshot reopen failed"
+python3 - "$ROOT" <<-'EOF' || fail "fetch: stats wrong"
+import glob, json, sys
+ds = [json.load(open(p)) for p in glob.glob(sys.argv[1] + "/fstats.*.json")]
+assert ds, "no fetch stats files"
+assert sum(d["fetches"] for d in ds) == 1, ds
+assert sum(d["bytes_fetched"] for d in ds) == 4 * 1024 * 1024, ds
+assert sum(d["fetch_hits"] for d in ds) >= 1, ds
+assert sum(d["fetch_fallbacks"] for d in ds) == 0, ds
+assert all(d["files_staged"] == 0 for d in ds), ds   # reads never count as staged
+EOF
+[ -e "$STAGE/.bblite-snap/chkpt_fetch" ]              || fail "fetch: snapshot not created"
+BBLITE_FETCH=1 $P ./writer vanish "$STORE/chkpt_fetch" 4
+[ ! -e "$STORE/chkpt_fetch" ]                         || fail "fetch: vanish left the store file"
+[ ! -e "$STAGE/.bblite-snap/chkpt_fetch" ]            || fail "fetch: deleted file still cached"
+rc=0; BBLITE_FETCH=1 $P ./writer verify "$STORE/chkpt_fetch" 4 || rc=$?
+[ $rc -ne 0 ]                                         || fail "fetch: snapshot resurrected a deleted file"
+BBLITE_FETCH=1 $P ./writer plain "$STORE/chkpt_fetch" 8 \
+    || fail "fetch: rewrite failed"
+BBLITE_FETCH=1 $P ./writer verify "$STORE/chkpt_fetch" 8 \
+    || fail "fetch: new generation not refetched (stale snapshot served)"
+
+# 19. fetch failure doctrine: a broken snapshot tier NEVER fails a read.
+#     Block the snapshot namespace with a regular file: every fetch must
+#     fall back to the store, counted, and the bytes must still be right.
+rm -rf "$STAGE/.bblite-snap"   # test 18 left the gen-2 snapshot in place
+touch "$STAGE/.bblite-snap"
+rm -f "$ROOT"/fbstats.*.json
+BBLITE_FETCH=1 BBLITE_STATS="$ROOT/fbstats" $P ./writer verify "$STORE/chkpt_fetch" 8 \
+    || fail "fallback: read through a broken cache must still succeed"
+rm -f "$STAGE/.bblite-snap"
+python3 - "$ROOT" <<-'EOF' || fail "fallback: stats wrong"
+import glob, json, sys
+d = json.load(open(glob.glob(sys.argv[1] + "/fbstats.*.json")[0]))
+assert d["fetches"] == 0 and d["fetch_fallbacks"] >= 1, d
+assert d["perm_failed"] == 0, d
+EOF
+
+# 20. durability outranks speed: at the watermark the read cache yields
+#     (watermark 0 => every fetch falls back); the read stays correct, exit 0
+rm -f "$ROOT"/wmstats.*.json
+BBLITE_FETCH=1 BBLITE_WATERMARK_PCT=0 BBLITE_STATS="$ROOT/wmstats" \
+    $P ./writer verify "$STORE/chkpt_fetch" 8 \
+    || fail "watermark: read must succeed on fallback"
+python3 - "$ROOT" <<-'EOF' || fail "watermark: stats wrong"
+import glob, json, sys
+d = json.load(open(glob.glob(sys.argv[1] + "/wmstats.*.json")[0]))
+assert d["fetches"] == 0 and d["fetch_fallbacks"] >= 1, d
+EOF
+
 echo "SMOKE OK"

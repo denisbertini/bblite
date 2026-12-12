@@ -52,7 +52,8 @@ jobs:
           NP=3 bash test/run_mpi.sh 2>&1 | tee ${RUNNER_TEMP}/mpigate.log
           grep -q 'MPIGATE OK' ${RUNNER_TEMP}/mpigate.log
           grep -q 'SHAREDGATE OK' ${RUNNER_TEMP}/mpigate.log
-          grep -q 'STAGED-TRAFFIC PROOF FAILED' ${RUNNER_TEMP}/mpigate.log && exit 1 || true
+          grep -q 'FETCHGATE OK' ${RUNNER_TEMP}/mpigate.log
+          grep -qE 'STAGED-TRAFFIC PROOF FAILED|FETCH ECONOMY PROOF FAILED' ${RUNNER_TEMP}/mpigate.log && exit 1 || true
 
       - name: Publish failure log as issue (debug aid)
         if: failure()
@@ -115,7 +116,8 @@ jobs:
           NP=3 bash test/run_mpi.sh 2>&1 | tee ${RUNNER_TEMP}/mpigate.log
           grep -q 'MPIGATE OK' ${RUNNER_TEMP}/mpigate.log
           grep -q 'SHAREDGATE OK' ${RUNNER_TEMP}/mpigate.log
-          grep -q 'STAGED-TRAFFIC PROOF FAILED' ${RUNNER_TEMP}/mpigate.log && exit 1 || true
+          grep -q 'FETCHGATE OK' ${RUNNER_TEMP}/mpigate.log
+          grep -qE 'STAGED-TRAFFIC PROOF FAILED|FETCH ECONOMY PROOF FAILED' ${RUNNER_TEMP}/mpigate.log && exit 1 || true
 
       - name: Publish failure log as issue (debug aid)
         if: failure()

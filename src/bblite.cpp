@@ -122,6 +122,8 @@ struct Config {
     int retryLimit = 8;                   // failed-drain retries per file before permanent
     bool logMode = false;                 // BBLITE_LOGMODE: per-writer sparse parts + merge
     bool probe = false;                   // BBLITE_PROBE: measure store, auto-size lanes
+    bool fetch = false;                   // BBLITE_FETCH: read snapshots (fetch = drain in reverse)
+    std::vector<std::string> fetchPatterns; // BBLITE_FETCH_PATTERN (default: BBLITE_PATTERN)
 };
 
 // Observable decisions: the envelope is the product, so every one of them
@@ -133,6 +135,11 @@ struct Counters {
     std::atomic<uint64_t> drainFailures{0};
     std::atomic<uint64_t> watermarkWaits{0};   // admissions delayed by backpressure
     std::atomic<uint64_t> commitBarriers{0};   // drainAllAndWait invocations
+    std::atomic<uint64_t> fetches{0};          // node-local snapshots created
+    std::atomic<uint64_t> bytesFetched{0};     // bytes copied store -> snapshot
+    std::atomic<uint64_t> fetchHits{0};        // opens attached to an existing snapshot
+    std::atomic<uint64_t> fetchFallbacks{0};   // fetch problem -> read served from store
+    std::atomic<uint64_t> snapshotsEvicted{0}; // read cache yielded to the watermark
 };
 
 struct Entry {
@@ -839,6 +846,260 @@ bool mergeAllLogs()
     return allOk;
 }
 
+// ------------------------------------------------- v2.x: read snapshots ---
+// BBLITE_FETCH=1: reads become first-class (fetch = drain in REVERSE; the
+// copy primitives are reused, the guarantees invert). A read-only open of
+// a fetch-pattern store file attaches a NODE-LOCAL SNAPSHOT: the first
+// reader wins an O_EXCL marker, copies store -> staging tmp -> fdatasync
+// -> atomic rename (the publish mechanism: the snapshot name never names
+// partial data), peers wait on the marker and attach to the same copy.
+// The returned app fd IS a snapshot fd (fd-inode design again): reads,
+// fstat, dup, mmap all native, zero per-read routing.
+//
+// Contract: snapshot-time contents, atomically complete (the store only
+// ever holds atomically published generations, so a copy can never catch
+// a torn file), immutable for the job, per node; multi-node needs no
+// coordination because reading immutable data has no shared state. Any
+// write/unlink/rename of the path through bblite invalidates the local
+// snapshot: new generation => refetch. NO cross-node or cross-job
+// coherence is claimed - the checkpoint immutability premise IS this
+// cache's coherence protocol (same premise every burst buffer leans on).
+//
+// Failure doctrine (the deliberate mirror of the write side): a READ
+// never fails because of the cache. Every fetch problem - marker lost,
+// tier at watermark, copy error - falls back to reading the store
+// directly, counted in fetch_fallbacks. Durability outranks speed:
+// snapshots are the lowest-priority tier data and the watermark
+// governor evicts them (LRU) before any write is ever slowed.
+std::string snapPathOf(const std::string& abs)
+{
+    return G->cfg.stageDir + "/.bblite-snap" + abs.substr(G->cfg.store.size());
+}
+
+bool fetchMatch(const std::string& abs)
+{
+    if (!G->cfg.fetch)
+        return false;
+    const std::vector<std::string>& pats =
+        G->cfg.fetchPatterns.empty() ? G->cfg.patterns : G->cfg.fetchPatterns;
+    const std::string base = abs.substr(abs.rfind('/') + 1);
+    for (const auto& p : pats)
+        if (fnmatch(p.c_str(), base.c_str(), 0) == 0)
+            return true;
+    return false;
+}
+
+// New generation (write-open), deletion, or rename: the local snapshot is
+// stale by definition. Two unlinks on tmpfs; and a marker unlinked while
+// a peer is mid-fetch merely downgrades that peer to store reads (safe:
+// fallback is always correct, just not fast).
+void invalidateSnapshot(const std::string& abs)
+{
+    if (!G->cfg.fetch)
+        return;
+    const std::string snap = snapPathOf(abs);
+    R->unlink(snap.c_str());
+    const std::string marker = snap + ".bblite-fetching";
+    R->unlink(marker.c_str());
+}
+
+int stageUsagePct()
+{ // same math as watermarkWait (currency of the tier, not dd floors)
+    struct statvfs vfs;
+    if (statvfs(G->cfg.stageDir.c_str(), &vfs) != 0)
+        return 0;
+    const unsigned long long total = (unsigned long long)vfs.f_blocks * vfs.f_frsize;
+    const unsigned long long avail = (unsigned long long)vfs.f_bavail * vfs.f_frsize;
+    return total ? (int)(100ull * (total - avail) / total) : 0;
+}
+
+// LRU eviction over the snapshot subtree only: the namespace separation
+// (.bblite-snap) is what makes eviction safe by construction - undrained
+// WRITES can never be evicted because they live elsewhere. Peers holding
+// an attached fd keep working (unlinked inode lives until close):
+// eviction can only make the future slower, never a read wrong.
+void evictSnapshots()
+{
+    const std::string root = G->cfg.stageDir + "/.bblite-snap";
+    struct Snap { std::string path; time_t mtime; };
+    std::vector<Snap> all;
+    std::vector<std::string> dirs{root};
+    while (!dirs.empty())
+    {
+        const std::string d = dirs.back();
+        dirs.pop_back();
+        DIR* dp = R->opendir(d.c_str());
+        if (dp == nullptr)
+            continue;
+        for (struct dirent* de = R->readdir(dp); de; de = R->readdir(dp))
+        {
+            const std::string n = de->d_name;
+            if (n == "." || n == "..")
+                continue;
+            const std::string p = d + "/" + n;
+            struct stat st;
+            if (R->stat(p.c_str(), &st) != 0)
+                continue;
+            if (S_ISDIR(st.st_mode))
+                dirs.push_back(p);
+            else if (S_ISREG(st.st_mode))
+                all.push_back({p, st.st_mtime});
+        }
+        R->closedir(dp);
+    }
+    std::sort(all.begin(), all.end(),
+              [](const Snap& a, const Snap& b) { return a.mtime < b.mtime; });
+    for (const auto& s : all)
+    {
+        if (R->unlink(s.path.c_str()) == 0 || errno == ENOENT)
+            G->cnt.snapshotsEvicted.fetch_add(1);
+        if (stageUsagePct() < G->cfg.watermarkPct)
+            break;
+    }
+}
+
+// Returns a snapshot fd, or -1 => caller must pass through to the real
+// store open (correct data, just slower: that is the fallback doctrine).
+int openFetchCommon(const std::string& abs)
+{
+    if (!fetchMatch(abs))
+        return -1;
+    struct stat ss;
+    if (R->stat(abs.c_str(), &ss) != 0 || !S_ISREG(ss.st_mode))
+        return -1; // nothing to snapshot: the real open gives the right errno
+    const std::string snap = snapPathOf(abs);
+    int fd = R->open(snap.c_str(), O_RDONLY, 0);
+    if (fd >= 0)
+    {
+        G->cnt.fetchHits.fetch_add(1);
+        logMsg("fetch hit %s -> %s\n", abs.c_str(), snap.c_str());
+        return fd;
+    }
+    const size_t slash = snap.rfind('/');
+    if (mkdirP(snap.substr(0, slash)) != 0)
+    {
+        G->cnt.fetchFallbacks.fetch_add(1);
+        return -1;
+    }
+    if (stageUsagePct() >= G->cfg.watermarkPct)
+    {
+        evictSnapshots(); // read cache yields FIRST, never write staging
+        if (stageUsagePct() >= G->cfg.watermarkPct)
+        {
+            G->cnt.fetchFallbacks.fetch_add(1);
+            logMsg("fetch skipped (staging at watermark): %s served from store\n",
+                   abs.c_str());
+            return -1;
+        }
+    }
+    const std::string marker = snap + ".bblite-fetching";
+    const int mk = R->open(marker.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (mk < 0)
+    {
+        if (errno != EEXIST)
+        {
+            G->cnt.fetchFallbacks.fetch_add(1);
+            return -1;
+        }
+        // A peer process on this node owns the fetch: wait for the atomic
+        // rename, or for the marker to vanish (= its failure). Bounded at
+        // ~30 s; expiry falls back to the store. A marker whose owner
+        // crashed is rare (same tmpfs, same job) and costs one slow read.
+        for (int i = 0; i < 3000 && !G->stop.load(); ++i)
+        {
+            fd = R->open(snap.c_str(), O_RDONLY, 0);
+            if (fd >= 0)
+            {
+                G->cnt.fetchHits.fetch_add(1);
+                return fd;
+            }
+            struct stat ms;
+            if (R->stat(marker.c_str(), &ms) != 0)
+            {
+                fd = R->open(snap.c_str(), O_RDONLY, 0); // completion race
+                if (fd >= 0)
+                {
+                    G->cnt.fetchHits.fetch_add(1);
+                    return fd;
+                }
+                break; // owner failed: fallback
+            }
+            usleep(10000);
+        }
+        G->cnt.fetchFallbacks.fetch_add(1);
+        return -1;
+    }
+    R->close(mk);
+    // winner: copy the generation into the snapshot namespace atomically
+    const int in = R->open(abs.c_str(), O_RDONLY, 0);
+    if (in < 0)
+    {
+        R->unlink(marker.c_str());
+        G->cnt.fetchFallbacks.fetch_add(1);
+        return -1;
+    }
+    const std::string tmp = snap + ".bblite-tmp." + std::to_string((int)getpid()) +
+                            "." + std::to_string((unsigned long long)G->seq.fetch_add(1));
+    const int out = R->open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    bool ok = out >= 0;
+    static const size_t CHUNK = 4u << 20;
+    std::vector<char> buf(CHUNK);
+    uint64_t off = 0;
+    while (ok && off < (uint64_t)ss.st_size)
+    {
+        const size_t want = std::min(CHUNK, (size_t)((uint64_t)ss.st_size - off));
+        const ssize_t got = R->pread(in, buf.data(), want, (off_t)off);
+        if (got <= 0)
+        {
+            ok = false;
+            break;
+        }
+        ssize_t put = 0;
+        while (put < got)
+        {
+            const ssize_t w = R->pwrite(out, buf.data() + put, (size_t)(got - put),
+                                        (off_t)(off + put));
+            if (w <= 0)
+                break;
+            put += w;
+        }
+        if (put < got)
+        {
+            ok = false;
+            break;
+        }
+        off += (uint64_t)got;
+    }
+    if (ok)
+        ok = R->fdatasync(out) == 0;
+    R->close(out);
+    R->close(in);
+    if (ok)
+        ok = R->rename(tmp.c_str(), snap.c_str()) == 0;
+    if (ok)
+        fsyncDirOf(snap);
+    if (!ok)
+    {
+        R->unlink(tmp.c_str());
+        R->unlink(marker.c_str()); // next reader may retry the fetch
+        G->cnt.fetchFallbacks.fetch_add(1);
+        logMsg("fetch of %s failed (%s): served from store\n", abs.c_str(), strerror(errno));
+        return -1;
+    }
+    R->unlink(marker.c_str());
+    G->cnt.fetches.fetch_add(1);
+    G->cnt.bytesFetched.fetch_add((uint64_t)ss.st_size);
+    logMsg("fetched %s -> snapshot %s (%llu MiB)\n", abs.c_str(), snap.c_str(),
+           (unsigned long long)(ss.st_size >> 20));
+    fd = R->open(snap.c_str(), O_RDONLY, 0);
+    if (fd < 0)
+    {
+        G->cnt.fetchFallbacks.fetch_add(1);
+        return -1;
+    }
+    return fd;
+}
+
 // ---------------------------------------------------------------- open path ---
 EntryPtr findEntry(int fd)
 {
@@ -854,7 +1115,10 @@ int openCommon(int dirfd, const char* path, int flags, mode_t mode)
     if (!G->cfg.enabled || path == nullptr)
         return -1;
     const std::string abs = absPath(dirfd, path);
-    if (abs.empty() || !underStore(abs) || !basenameMatches(abs))
+    if (abs.empty() || !underStore(abs))
+        return -1;
+    const bool wp = basenameMatches(abs); // write-pattern (staging candidate)
+    if (!wp && !fetchMatch(abs))          // fetch-pattern-only reads still enter
         return -1;
     if (flags & O_TMPFILE)
     {
@@ -880,23 +1144,44 @@ int openCommon(int dirfd, const char* path, int flags, mode_t mode)
                     (int)getpid(), abs.c_str());
         flags &= ~O_DIRECT;
     }
-    if (G->cfg.logMode)
-        return openLogCommon(abs, flags, mode);
-
-    // read-only open of a not-yet-drained staged file: serve from staging.
     if ((flags & O_ACCMODE) == O_RDONLY)
     {
-        std::lock_guard<std::mutex> lk(G->mtx);
-        auto it = G->byFinal.find(abs);
-        if (it == G->byFinal.end() || it->second->stageFd < 0)
-            return -1; // nothing staged: the real open (or ENOENT) is correct
-        int fd = R->open(it->second->stagePath.c_str(), O_RDONLY, 0);
-        if (fd < 0)
-            return -1;
-        G->fdMap[fd] = it->second;
-        it->second->refs++;
-        return fd;
+        // Read priority is exactly: own staging (read-your-writes) > node
+        // snapshot (fetch) > store. Staged data always beats a snapshot of
+        // an older generation; a snapshot always beats a store round trip.
+        if (wp)
+        {
+            if (G->cfg.logMode)
+            {
+                const int lfd = openLogCommon(abs, flags, mode);
+                if (lfd >= 0)
+                    return lfd;
+            }
+            else
+            {
+                std::lock_guard<std::mutex> lk(G->mtx);
+                auto it = G->byFinal.find(abs);
+                if (it != G->byFinal.end() && it->second->stageFd >= 0)
+                {
+                    // read-only open of a not-yet-drained staged file: serve
+                    // from staging.
+                    int fd = R->open(it->second->stagePath.c_str(), O_RDONLY, 0);
+                    if (fd < 0)
+                        return -1;
+                    G->fdMap[fd] = it->second;
+                    it->second->refs++;
+                    return fd;
+                }
+            }
+        }
+        return openFetchCommon(abs); // -1 => the real open (or ENOENT) is right
     }
+
+    invalidateSnapshot(abs); // a new generation starts at this write-open
+    if (!wp)
+        return -1; // fetch-pattern only: writes stay direct on the store
+    if (G->cfg.logMode)
+        return openLogCommon(abs, flags, mode);
 
     if (flags & O_CREAT)
         watermarkWait(); // admission control for a new checkpoint
@@ -1180,12 +1465,15 @@ void statsDump()
         return;
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s.%d.json", G->cfg.statsPath.c_str(), (int)getpid());
-    char buf[512];
+    char buf[768]; // fits the full counter set; truncated JSON would poison tooling
     const int n = snprintf(buf, sizeof buf,
                            "{\"pid\": %d, \"enabled\": %d, \"files_staged\": %llu, "
                            "\"files_published\": %llu, \"bytes_published\": %llu, "
                            "\"drain_failures\": %llu, \"perm_failed\": %d, "
-                           "\"watermark_waits\": %llu, \"commit_barriers\": %llu}\n",
+                           "\"watermark_waits\": %llu, \"commit_barriers\": %llu, "
+                           "\"fetches\": %llu, \"bytes_fetched\": %llu, "
+                           "\"fetch_hits\": %llu, \"fetch_fallbacks\": %llu, "
+                           "\"snapshots_evicted\": %llu}\n",
                            (int)getpid(), G->cfg.enabled ? 1 : 0,
                            (unsigned long long)G->cnt.filesStaged.load(),
                            (unsigned long long)G->cnt.filesPublished.load(),
@@ -1193,7 +1481,12 @@ void statsDump()
                            (unsigned long long)G->cnt.drainFailures.load(),
                            G->permFailed.load(),
                            (unsigned long long)G->cnt.watermarkWaits.load(),
-                           (unsigned long long)G->cnt.commitBarriers.load());
+                           (unsigned long long)G->cnt.commitBarriers.load(),
+                           (unsigned long long)G->cnt.fetches.load(),
+                           (unsigned long long)G->cnt.bytesFetched.load(),
+                           (unsigned long long)G->cnt.fetchHits.load(),
+                           (unsigned long long)G->cnt.fetchFallbacks.load(),
+                           (unsigned long long)G->cnt.snapshotsEvicted.load());
     if (n <= 0)
         return;
     const int fd = R->open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -1319,6 +1612,22 @@ void initOnce()
             cfg.logMode = atoi(v) != 0;
         if (const char* v = getenv("BBLITE_PROBE"))
             cfg.probe = atoi(v) != 0;
+        if (const char* v = getenv("BBLITE_FETCH"))
+            cfg.fetch = atoi(v) != 0;
+        if (const char* v = getenv("BBLITE_FETCH_PATTERN"))
+        {
+            std::string pat = v;
+            size_t pos = 0;
+            while (pos < pat.size())
+            {
+                size_t sp = pat.find(' ', pos);
+                if (sp == std::string::npos)
+                    sp = pat.size();
+                if (sp > pos)
+                    cfg.fetchPatterns.push_back(pat.substr(pos, sp - pos));
+                pos = sp + 1;
+            }
+        }
         if (cfg.retryLimit < 0)
             cfg.retryLimit = 0;
         if (cfg.lanes < 1)
@@ -1522,6 +1831,7 @@ int unlink(const char* path)
     const std::string abs = G->cfg.enabled ? absPath(AT_FDCWD, path) : std::string();
     if (underStore(abs))
     {
+        invalidateSnapshot(abs); // a deleted file must not live on in a cache
         std::lock_guard<std::mutex> lk(G->mtx);
         auto logIt = G->logByFinal.find(abs);
         if (logIt != G->logByFinal.end())
@@ -1577,7 +1887,10 @@ int rename(const char* from, const char* to)
     const std::string absF = G->cfg.enabled ? absPath(AT_FDCWD, from) : std::string();
     if (underStore(absF))
     {
+        invalidateSnapshot(absF);
         const std::string absT = absPath(AT_FDCWD, to);
+        if (underStore(absT))
+            invalidateSnapshot(absT); // rename overwrites: old target cache stale
         if (!underStore(absT))
         {
             if (!G->escapeWarned.exchange(true))

@@ -113,7 +113,15 @@ and byte-exact vs. run-without-bblite for EPOCH SDF and FLASH HDF5 dumps.
    `xrootd/eos` (reuse the feat-eosw async write pipeline + create-on-open
    semantics: here they are *easier* than BP5's — whole materialized
    objects, no sidecar dance) → `s3` (multipart upload).
-2. **Reader preload / stage-in**: drained checkpoints fetched to the
+2. ~~**Reader preload / stage-in**~~ **R1 landed** (`BBLITE_FETCH=1`: node-local read
+   snapshots, O_EXCL election + atomic publish reused in reverse; write-open/
+   unlink/rename invalidation; fallback-on-any-fetch-problem doctrine; LRU
+   eviction below the watermark — snapshots yield to undrained writes).
+   Gated: smoke 18-20 + `fetchgate` (2 generations, byte-exact, fetch
+   economy asserted from stats: exactly one store copy per generation per
+   node). Remaining: R2 stripe-parallel fetch across ranks, R3 threshold
+   promotion for partial/analysis reads, restart-storm measurement on real
+   Lustre. Original note: drained checkpoints fetched to the
    staging tier on restart-open; analysis (sdf2opmd/flash2opmd) consume
    drained files over the same user-space protocols — no mount needed.
 3. **NVMe overflow tier, SLC-aware admission** (staging governor):
@@ -270,3 +278,32 @@ to the README with a *reason*, never silently skipped.
   resolves -lmpi through the ambient LD_LIBRARY_PATH at link time).
   Log-mode counters (files_staged/files_published) were missing and are
   now counted: stats prove winner election (N staged, 1 published).
+* 2026-12: read side R1 = NODE-LOCAL SNAPSHOT FETCH (`BBLITE_FETCH=1`),
+  fetch-as-drain-in-reverse: O_EXCL election + tmp/fdatasync/rename atomic
+  publish reused for store->staging copies; the app fd IS the snapshot fd
+  (fd-inode design again: reads/fstat/dup native, zero per-read routing).
+  Freshness contract: snapshot-time, atomically complete (the store only
+  holds published generations), immutable for the job, per node - the
+  checkpoint immutability premise IS the coherence protocol; no
+  cross-node/cross-job coherence claimed, multi-node fetch needs no
+  coordination because immutable reads have no shared state. Invalidation:
+  any write-open/unlink/rename of the path drops the local snapshot
+  (refetch = new generation; unlink cannot resurrect). Failure doctrine
+  (deliberate mirror of writes): a READ never fails because of the cache -
+  every fetch problem falls back to the store, counted (`fetch_fallbacks`),
+  exit 0. Tier law: snapshots are the lowest priority (own .bblite-snap
+  namespace => eviction can never touch undrained writes; LRU-evicted
+  before the watermark pauses a checkpoint). Rejected: Markov/predictive
+  readahead (MAD2/CoCache graveyard: the app DECLARES restart reads;
+  predicted offsets under MPI-IO are the engine's, not the app's; our own
+  PLT-bypass measurement means the trace would be incomplete) - instead a
+  BBLITE_TRACE recorder may be added cluster-day to let data adjudicate.
+  Gated: smoke 18-20 (mechanics+invalidation+fallback+watermark priority)
+  + fetchgate MPI gate (2 generations byte-exact; economy asserted from
+  stats: exactly 1 store copy per generation per node), gcc+clang, ROMIO
+  + OMPIO, np=2/4. R1 is whole-file eager BY DESIGN; R3 threshold
+  promotion covers partial/analysis reads.
+* 2026-12: README rewritten to plain-physics-user register (user draft,
+  honesty-corrected: log-mode no longer "prototype" (shipped, single-node;
+  multi-node pending), 0.4 GiB/s labeled reference-system, fetch R1
+  listed, badge row + docs link kept).
