@@ -81,6 +81,7 @@ Nothing matches → nothing changes: with `BBLITE` unset, or a file outside
 | `BBLITE_DRAIN_LANES` | `4` | Background drain threads. Per-lane throughput is store-per-stream-bound (~0.4 GiB/s measured); width is how you scale. |
 | `BBLITE_MPI_SYNC` | `0` | Interpose `MPI_Barrier` / `MPI_File_close` / `MPI_Finalize`: staged bytes become durable at close and visible across ranks at every barrier (double-barrier commit). Adds real drain work at each barrier — opt in deliberately. |
 | `BBLITE_VERBOSE` | `0` | Log staging/drain decisions to stderr. |
+| `BBLITE_STATS` | — | Prefix for a per-process JSON of the decision counters (`<prefix>.<pid>.json`: files staged/published, bytes published, drain failures, watermark waits, commit barriers). Written at exit; `bblite_stats_dump()` mid-run. |
 
 ## Semantics contract (v0)
 

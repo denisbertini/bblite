@@ -58,7 +58,8 @@ Interception is trivial; meaningful POSIX is the project. v0 decisions:
 |---|---|---|
 | `fsync` durability | hard drain barrier per file | low |
 | `close` semantics | async drain queued | cross-node rule above |
-| checkpoint commit by `rename` | staged rename + store-side follow | rename chains (`a→b→c` pre-drain) need a stress test |
+| checkpoint commit by `rename` | staged rename + store-side follow | **rename chains (`a→b→c` pre-drain) gate-tested** (smoke 11) |
+| shrink/grow after publish | full-image publish uses the *current* staged size; a shrunk file re-publishes (no stale oversized image) — smoke 9/10 | sparse holes publish as zeros, by design |
 | slot reuse (`O_TRUNC` on same path) | old version drained/reset first (race-tested in smoke) | staging-inode unlink on reopen race is cosmetic (space, not data) |
 | `unlink` before drain | tombstone: never resurrects a deleted checkpoint | — |
 | stdio (`fopen`) | intercepted + `fdopen` over staged fd; glibc-internal `__open` bypasses the `open` interpose — hence the `fopen/fopen64/fclose` trio | `freopen`, `fmemopen` oddities |

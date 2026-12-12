@@ -8,6 +8,7 @@ cd "$(dirname "$0")/.."
 command -v mpicc >/dev/null || { echo "SKIP: no mpicc on PATH" >&2; exit 0; }
 command -v mpirun >/dev/null || { echo "SKIP: no mpirun on PATH" >&2; exit 0; }
 [ -x mpigate ] || mpicc -O2 -o mpigate test/mpigate.c
+[ -x sharedgate ] || mpicc -O2 -o sharedgate test/sharedgate.c
 
 NP=${NP:-4}
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/bblite-mpigate.XXXXXX")
@@ -20,16 +21,20 @@ export BBLITE=1 BBLITE_STORE="$STORE" BBLITE_STAGING_DIR="$STAGE" \
 export LD_PRELOAD=$PWD/libbblite.so
 
 # propagate LD_PRELOAD explicitly across launcher boundaries (flags differ)
-OUT=$ROOT/out
-if mpirun --version 2>&1 | grep -qi 'open rtem\|openmpi'; then
-    mpirun -np "$NP" -x BBLITE -x BBLITE_STORE -x BBLITE_STAGING_DIR \
-        -x BBLITE_PATTERN -x BBLITE_DRAIN_LANES -x BBLITE_MPI_SYNC \
-        -x LD_PRELOAD ./mpigate >"$OUT" 2>&1 || true
-else
-    # MPICH / Intel MPI: environment is inherited; -genv for the critical one
-    mpirun -np "$NP" -genv LD_PRELOAD "$PWD/libbblite.so" ./mpigate >"$OUT" 2>&1 \
-      || mpirun -np "$NP" ./mpigate >"$OUT" 2>&1 || true
-fi
-cat "$OUT"
-grep -q 'MPIGATE OK' "$OUT" || { echo "MPIGATE FAIL" >&2; exit 1; }
-echo "MPIGATE OK (np=$NP)"
+run_gate() {  # $1 = gate binary; fresh store per gate keeps assertions clean
+    local OUT=$ROOT/out.$1
+    if mpirun --version 2>&1 | grep -qi 'open rtem\|openmpi'; then
+        mpirun -np "$NP" -x BBLITE -x BBLITE_STORE -x BBLITE_STAGING_DIR \
+            -x BBLITE_PATTERN -x BBLITE_DRAIN_LANES -x BBLITE_MPI_SYNC \
+            -x LD_PRELOAD ./"$1" >"$OUT" 2>&1 || true
+    else
+        # MPICH / Intel MPI: environment is inherited; -genv for the critical one
+        mpirun -np "$NP" -genv LD_PRELOAD "$PWD/libbblite.so" ./"$1" >"$OUT" 2>&1 \
+          || mpirun -np "$NP" ./"$1" >"$OUT" 2>&1 || true
+    fi
+    cat "$OUT"
+    grep -q "${1^^} OK" "$OUT" || { echo "$1 FAIL" >&2; exit 1; }
+    echo "$1 OK (np=$NP)"
+}
+run_gate mpigate
+run_gate sharedgate

@@ -1,4 +1,5 @@
 libbblite.so
 writer
 mpigate
+sharedgate
 *.o

@@ -15,6 +15,9 @@ writer: test/writer.c
 mpigate: test/mpigate.c
 	$(MPICC) -O2 -o $@ $<
 
+sharedgate: test/sharedgate.c
+	$(MPICC) -O2 -o $@ $<
+
 test: all
 	bash test/smoke.sh
 
@@ -22,6 +25,6 @@ test-mpi: all
 	bash test/run_mpi.sh
 
 clean:
-	rm -f libbblite.so writer mpigate
+	rm -f libbblite.so writer mpigate sharedgate
 
 .PHONY: all test test-mpi clean

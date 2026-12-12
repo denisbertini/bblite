@@ -111,6 +111,18 @@ struct Config {
     int lanes = 4;                        // drain worker threads
     bool verbose = false;
     bool mpiSync = false;                 // PMPI rendezvous interpose (v1)
+    std::string statsPath;                // BBLITE_STATS: dump <path>.<pid>.json at exit
+};
+
+// Observable decisions: the envelope is the product, so every one of them
+// gets a counter, exported per process as JSON (money-experiment fuel).
+struct Counters {
+    std::atomic<uint64_t> filesStaged{0};
+    std::atomic<uint64_t> filesPublished{0};   // atomic renames (incl. re-publish)
+    std::atomic<uint64_t> bytesPublished{0};   // sum over published images (re-publish counts)
+    std::atomic<uint64_t> drainFailures{0};
+    std::atomic<uint64_t> watermarkWaits{0};   // admissions delayed by backpressure
+    std::atomic<uint64_t> commitBarriers{0};   // drainAllAndWait invocations
 };
 
 struct Entry {
@@ -119,6 +131,7 @@ struct Entry {
     int stageFd = -1;                     // private fd, survives app renames
     int refs = 0;                         // app-visible fds
     uint64_t copied = 0;                  // bytes durably renamed to store
+    bool published = false;               // a final image exists on the store
     bool queued = false;
     bool tombstone = false;               // unlinked before drain completed
 };
@@ -126,6 +139,7 @@ using EntryPtr = std::shared_ptr<Entry>;
 
 struct State {
     Config cfg;
+    Counters cnt;
     std::mutex mtx;                       // guards everything below
     std::condition_variable cv;
     std::deque<EntryPtr> queue;
@@ -268,6 +282,7 @@ void watermarkWait()
             return;
         }
         logMsg("watermark backpressure: staging at %llu%%, waiting for drain\n", pct);
+        G->cnt.watermarkWaits.fetch_add(1);
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 }
@@ -332,11 +347,15 @@ bool copyRange(Entry& e, uint64_t from, uint64_t size)
     if (!ok)
     {
         R->unlink(tmp);
+        G->cnt.drainFailures.fetch_add(1);
         fprintf(stderr, "bblite[%d]: drain of %s failed (%s)\n", (int)getpid(),
                 e.finalPath.c_str(), strerror(errno));
         return false;
     }
     e.copied = size;
+    e.published = true;
+    G->cnt.filesPublished.fetch_add(1);
+    G->cnt.bytesPublished.fetch_add(size);
     return true;
 }
 
@@ -347,7 +366,10 @@ bool drainEntry(Entry& e)
         struct stat st;
         if (e.stageFd < 0 || R->fstat(e.stageFd, &st) != 0)
             return false;
-        if (e.copied >= (uint64_t)st.st_size)
+        // Equality, not >=: a file that SHRANK since its publish (app
+        // ftruncate) must be re-published, or the store keeps the oversized
+        // stale image. The published flag covers the zero-size checkpoint.
+        if (e.published && e.copied == (uint64_t)st.st_size)
             return true;
         // ALWAYS publish the full staged image, never a tail slice: the tmp
         // file would carry a hole over the already-published prefix and the
@@ -394,7 +416,8 @@ void workerLoop()
             struct stat st;
             const uint64_t sz =
                 (e->stageFd >= 0 && R->fstat(e->stageFd, &st) == 0) ? (uint64_t)st.st_size : 0;
-            if (e->refs == 0 && !e->tombstone && e->stageFd >= 0 && e->copied >= sz)
+            if (e->refs == 0 && !e->tombstone && e->stageFd >= 0 && e->published &&
+                e->copied >= sz)
             {
                 R->close(e->stageFd);
                 e->stageFd = -1;
@@ -529,6 +552,7 @@ int openCommon(int dirfd, const char* path, int flags, mode_t mode)
     e->stagePath = stagePath;
     e->stageFd = sfd;
     e->refs = 1;
+    G->cnt.filesStaged.fetch_add(1);
     G->fdMap[fd] = e;
     G->byFinal[abs] = e;
     logMsg("staged %s -> %s\n", abs.c_str(), stagePath.c_str());
@@ -656,6 +680,7 @@ int realBarrier(unsigned long long comm)
 // destructor time and by every MPI rendezvous when BBLITE_MPI_SYNC=1.
 bool drainAllAndWait(int timeoutMs)
 {
+    G->cnt.commitBarriers.fetch_add(1);
     {
         std::lock_guard<std::mutex> lk(G->mtx);
         for (auto& kv : G->byFinal)
@@ -682,6 +707,47 @@ bool mpiSyncActive()
 {
     return R && R->pmpiBarrier && G && G->cfg.enabled && G->cfg.mpiSync &&
            !G->stop.load();
+}
+
+// One-line JSON per process (rank-safe: the pid makes each file unique).
+// Written at exit; call bblite_stats_dump() mid-run for an early peek.
+void statsDump()
+{
+    if (G->cfg.statsPath.empty())
+        return;
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s.%d.json", G->cfg.statsPath.c_str(), (int)getpid());
+    char buf[512];
+    const int n = snprintf(buf, sizeof buf,
+                           "{\"pid\": %d, \"enabled\": %d, \"files_staged\": %llu, "
+                           "\"files_published\": %llu, \"bytes_published\": %llu, "
+                           "\"drain_failures\": %llu, \"watermark_waits\": %llu, "
+                           "\"commit_barriers\": %llu}\n",
+                           (int)getpid(), G->cfg.enabled ? 1 : 0,
+                           (unsigned long long)G->cnt.filesStaged.load(),
+                           (unsigned long long)G->cnt.filesPublished.load(),
+                           (unsigned long long)G->cnt.bytesPublished.load(),
+                           (unsigned long long)G->cnt.drainFailures.load(),
+                           (unsigned long long)G->cnt.watermarkWaits.load(),
+                           (unsigned long long)G->cnt.commitBarriers.load());
+    if (n <= 0)
+        return;
+    const int fd = R->open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+    {
+        fprintf(stderr, "bblite[%d]: cannot write stats to %s (%s)\n", (int)getpid(), path,
+                strerror(errno));
+        return;
+    }
+    ssize_t put = 0;
+    while (put < n)
+    {
+        const ssize_t w = R->write(fd, buf + put, (size_t)(n - put));
+        if (w <= 0)
+            break;
+        put += w;
+    }
+    R->close(fd);
 }
 
 // ------------------------------------------------------------------ init ---
@@ -777,6 +843,8 @@ void initOnce()
             cfg.verbose = atoi(v) != 0;
         if (const char* v = getenv("BBLITE_MPI_SYNC"))
             cfg.mpiSync = atoi(v) != 0;
+        if (const char* v = getenv("BBLITE_STATS"))
+            cfg.statsPath = v;
         if (cfg.lanes < 1)
             cfg.lanes = 1;
         if (cfg.enabled && (cfg.store.empty() || cfg.stageDir.empty() || cfg.patterns.empty()))
@@ -814,6 +882,7 @@ __attribute__((destructor)) void bbliteDtor()
     if (G == nullptr || !G->cfg.enabled)
         return;
     drainAllAndWait(3600000); // up to 1 h: never exit undrained
+    statsDump(); // final counters land before the process disappears
     G->stop.store(true);
     G->cv.notify_all();
     for (auto& t : G->workers)
@@ -1137,6 +1206,15 @@ void bblite_commit_all(void)
     initOnce();
     if (G && G->cfg.enabled && !G->stop.load())
         drainAllAndWait(3600000);
+}
+
+// Write the current counters to BBLITE_STATS.<pid>.json without waiting
+// for exit (the destructor does the final dump anyway).
+void bblite_stats_dump(void)
+{
+    initOnce();
+    if (G && G->cfg.enabled)
+        statsDump();
 }
 
 } // extern "C"

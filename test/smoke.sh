@@ -12,7 +12,7 @@ STORE=$ROOT/store STAGE=$ROOT/stage
 mkdir -p "$STORE" "$STAGE"
 export BBLITE=1 BBLITE_STORE="$STORE" BBLITE_STAGING_DIR="$STAGE" \
        BBLITE_PATTERN='chkpt*' BBLITE_WATERMARK_PCT=95 BBLITE_DRAIN_LANES=2 \
-       BBLITE_VERBOSE=${V:-0}
+       BBLITE_STATS="$ROOT/stats" BBLITE_VERBOSE=${V:-0}
 P="env LD_PRELOAD=$PWD/libbblite.so"
 fail() { echo "SMOKE FAIL: $*" >&2; exit 1; }
 
@@ -58,5 +58,43 @@ BBLITE=0 $P ./writer plain "$STORE/chkpt_off" 4
 $P ./writer split "$STORE/chkpt_split" 8
 [ "$(stat -c%s "$STORE/chkpt_split")" = $((16*1024*1024)) ] || fail "split: wrong size"
 ./writer verify "$STORE/chkpt_split" 16 >/dev/null || fail "split: prefix clobbered on re-drain"
+
+# 9. shrink: ftruncate down after writing (no fsync in between) - the
+#    published image must match the SHRUNK size, never keep a stale oversized file
+$P ./writer shrink "$STORE/chkpt_shrink" 8
+[ "$(stat -c%s "$STORE/chkpt_shrink")" = $((4*1024*1024)) ] || fail "shrink: stale oversized image"
+./writer verifyhead "$STORE/chkpt_shrink" 4 4 >/dev/null || fail "shrink: content mismatch"
+
+# 10. grow: sparse checkpoint - ftruncate big, fill the head; the hole
+#     region must publish as zeros with the exact total size
+$P ./writer grow "$STORE/chkpt_grow" 8 2
+./writer verifyhead "$STORE/chkpt_grow" 2 8 >/dev/null || fail "grow: sparse publish wrong"
+
+# 11. rename chain a->b->c pre-drain: final name holds the content, the
+#     intermediate and original names must not exist on the store
+$P ./writer chain "$STORE/chkpt_a" 4
+./writer verify "$STORE/chkpt_a.c" 4 >/dev/null     || fail "chain: content lost"
+[ ! -e "$STORE/chkpt_a" ]                            || fail "chain: original name leaked"
+[ ! -e "$STORE/chkpt_a.b" ]                          || fail "chain: intermediate name leaked"
+[ -z "$(ls -A "$STAGE")" ]                           || fail "chain: staging not reclaimed"
+
+# 12. vanish: unlink before exit -> deleted checkpoint never resurrects
+#     from the pending drain, and no tmp litter is left behind
+$P ./writer vanish "$STORE/chkpt_gone" 4
+[ ! -e "$STORE/chkpt_gone" ]                         || fail "vanish: checkpoint resurrected"
+[ -z "$(find "$STORE" -name '*.bblite-tmp.*' -print -quit)" ] || fail "vanish: tmp litter"
+
+# 13. stats: BBLITE_STATS produced exact counters for this run
+rm -f "$ROOT".stats.*.json "$ROOT"/stats.*.json 2>/dev/null || true
+$P ./writer plain "$STORE/chkpt_stats" 8
+SF=$(ls "$ROOT"/stats.*.json 2>/dev/null | head -1)
+[ -n "$SF" ] || fail "stats: no stats file written"
+python3 - "$SF" <<-'EOF' || fail "stats: counters wrong"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["files_staged"] >= 1 and d["drain_failures"] == 0
+assert d["bytes_published"] >= 8 * 1024 * 1024   # full-image publish (may re-publish)
+assert d["commit_barriers"] >= 1                 # the exit barrier counted
+EOF
 
 echo "SMOKE OK"

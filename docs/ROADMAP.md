@@ -38,8 +38,10 @@ beyond libc/pthread; optional MPI runtime detected at runtime):
 
 | gate | what it proves | status |
 |---|---|---|
-| `test/smoke.sh` (8 tests) | spill, stdio, fsync barrier, slot reuse, passthrough, cadence soak, disabled-mode, **split-publish regression** | PASS |
-| `test/run_mpi.sh` (np=2, np=4) | POSIX and MPI-IO (ROMIO) checkpoint paths written under the shim; cross-rank visibility after one `MPI_Barrier`; byte-exact verify of every rank's files by every rank | PASS (Intel MPI) |
+| `test/smoke.sh` (13 tests) | spill, stdio, fsync barrier, slot reuse, passthrough, cadence soak, disabled-mode, **split-publish regression**, shrink re-publish, sparse grow, **rename chains**, unlink-no-resurrect, stats counters | PASS (gcc, clang) |
+| `test/run_mpi.sh mpigate` (np=2, np=4) | POSIX and MPI-IO (ROMIO) checkpoint paths written under the shim; cross-rank visibility after one `MPI_Barrier`; byte-exact verify of every rank's files by every rank | PASS (Intel MPI, MPICH/CI) |
+| `test/run_mpi.sh sharedgate` (np=2, np=4) | **same-node multi-rank shared file**: N disjoint ranges of ONE logical file, barrier-commit, byte-exact full-file verify. Scope is honest: same-node only — multi-node shared files are the v2 log-merge design | PASS (Intel MPI) |
+| `BBLITE_STATS` | decision counters exact (asserted by smoke 13); the money experiment's measurement channel | PASS |
 
 Fixed/learned on the way (do not regress):
 * **Split-publish corruption (v0)**: re-drain of an fsync-published file
@@ -76,7 +78,10 @@ Exit gate:
    openmpi runners), failure logs published as issues.
 
 ### v2 — "shared files across ranks" (the crux; goal: main-conference paper)
-The design decision v0 defers honestly (cross-node rule). MPI-IO shared
+The design decision v0 defers honestly (cross-node rule). Note the
+`sharedgate` already proves the SAME-NODE shared-file case (shared staging
+inode + full-image publish converges); what v2 must deliver is the
+MULTI-NODE case, where each node holds a partial local copy. MPI-IO shared
 files mean N ranks on M nodes each own disjoint byte ranges of one logical
 file; node-local staging makes M partial local copies. Solution shape
 (IOFive/UnifyFS demonstrated halves; the combination with a governed
@@ -121,15 +126,15 @@ acceleration from staging.
 
 ## 3. Engineering backlog (cross-cutting)
 
-* Correctness: rename-chain stress (`a→b→c` pre-drain, DESIGN §4);
-  `ftruncate`/`fallocate` interpose (truncation of staged files is
-  currently app-visible only via staging inode — verify ROMIO never
-  ftruncates a staged path); `stat`/`statx` completeness; mmap warning
-  instrumentation (v1: warn once per staged file that gets mmap'd).
+* Correctness: ~~rename-chain stress~~ **done** (smoke 11); ~~truncate of
+  staged files~~ **done** (smoke 9/10: shrink re-publishes, sparse grow
+  publishes zeros); `stat`/`statx` completeness; `fallocate` interpose
+  check; mmap warning instrumentation (v1: warn once per staged file
+  that gets mmap'd).
 * Robustness: per-file drain retry with capped backoff + loud final
   failure (never silent); `bblite_commit_all()` error channel (return
-  int); stats export (`BBLITE_STATS=file` JSON: bytes staged/drained,
-  lane rates, watermark stalls) — needed for the money experiment anyway.
+  int); ~~stats export~~ **done** (`BBLITE_STATS` JSON, asserted by
+  smoke 13) — the money experiment can consume it directly.
 * Governor: init-time store probe (W buffered streams, ramp to plateau —
   same discipline as DESIGN §3) to auto-size `BBLITE_DRAIN_LANES`;
   per-lane pacing token bucket so a store slowdown degrades smoothly

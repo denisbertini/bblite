@@ -3,6 +3,7 @@
 // content: byte at offset k == (k*31 + k/8128) & 0xff  (position-dependent)
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +53,86 @@ int main(int argc, char** argv)
 
     if (!strcmp(mode, "plain") || !strcmp(mode, "fsync"))
         return write_pass(path, total, !strcmp(mode, "fsync"));
+
+    if (!strcmp(mode, "vanish")) {  // write, close, unlink: a deleted
+        // checkpoint must never resurrect from a pending drain
+        if (write_pass(path, total, 0)) return 1;
+        if (unlink(path) != 0) { perror("vanish unlink"); return 1; }
+        return 0;
+    }
+
+    if (!strcmp(mode, "shrink")) {  // write total MB, ftruncate to MB/2,
+        // close: the published image must shrink too (no stale oversized file)
+        unsigned char* buf = malloc(CHUNK);
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) { perror("open shrink"); return 1; }
+        for (long off = 0; off < total; off += CHUNK) {
+            fill(buf, off);
+            long put = 0;
+            while (put < CHUNK) {
+                ssize_t w = write(fd, buf + put, CHUNK - put);
+                if (w <= 0) { perror("shrink write"); return 1; }
+                put += w;
+            }
+        }
+        if (ftruncate(fd, total / 2) != 0) { perror("ftruncate"); return 1; }
+        free(buf);
+        return close(fd) == 0 ? 0 : (perror("shrink close"), 1);
+    }
+
+    if (!strcmp(mode, "grow")) {  // ftruncate to total, fill the first
+        // argv[4] MB with the pattern: the rest must publish as zeros
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) { perror("open grow"); return 1; }
+        if (ftruncate(fd, total) != 0) { perror("grow ftruncate"); return 1; }
+        const long filled = atol(argv[4]) * 1024L * 1024L;
+        unsigned char* buf = malloc(CHUNK);
+        for (long off = 0; off < filled; off += CHUNK) {
+            fill(buf, off);
+            long put = 0;
+            while (put < CHUNK) {
+                ssize_t w = pwrite(fd, buf + put, CHUNK - put, off + put);
+                if (w <= 0) { perror("grow pwrite"); return 1; }
+                put += w;
+            }
+        }
+        free(buf);
+        return close(fd) == 0 ? 0 : (perror("grow close"), 1);
+    }
+
+    if (!strcmp(mode, "chain")) {  // write to <path>, then rename
+        // path -> path.b -> path.c before exit, before any drain: staged
+        // renames must chain and the final name must hold the content
+        if (write_pass(path, total, 0)) return 1;
+        char b[PATH_MAX + 8], c[PATH_MAX + 8];
+        snprintf(b, sizeof b, "%s.b", path);
+        snprintf(c, sizeof c, "%s.c", path);
+        if (rename(path, b) != 0) { perror("chain rename 1"); return 1; }
+        if (rename(b, c) != 0) { perror("chain rename 2"); return 1; }
+        return 0;
+    }
+
+    if (!strcmp(mode, "range")) {  // write one MB range [argv[4],argv[5])
+        // of a shared file with the argv[6]-seeded pattern (shared gate)
+        const long from = atol(argv[4]) * 1024L * 1024L;
+        const long to = atol(argv[5]) * 1024L * 1024L;
+        const int seed = argc > 6 ? atoi(argv[6]) : 0;
+        int fd = open(path, O_WRONLY | O_CREAT, 0644);
+        if (fd < 0) { perror("open range"); return 1; }
+        unsigned char* buf = malloc(CHUNK);
+        for (long off = from; off < to; off += CHUNK) {
+            for (int i = 0; i < CHUNK; i++)
+                buf[i] = (unsigned char)((off + i) * 31 + (off + i) / 8128 + seed * 7);
+            long put = 0;
+            while (put < CHUNK) {
+                ssize_t w = pwrite(fd, buf + put, CHUNK - put, off + put);
+                if (w <= 0) { perror("range pwrite"); return 1; }
+                put += w;
+            }
+        }
+        free(buf);
+        return close(fd) == 0 ? 0 : (perror("range close"), 1);
+    }
 
     if (!strcmp(mode, "split")) {  // write MB, fsync (publish v1), keep
         // writing to the SAME fd another MB, close: exercises the
@@ -110,6 +191,33 @@ int main(int argc, char** argv)
             struct timespec g = {gap_ms / 1000, (long)(gap_ms % 1000) * 1000000L};
             nanosleep(&g, 0);
         }
+        return 0;
+    }
+
+    if (!strcmp(mode, "verifyhead")) {  // argv[3]=filled MB (pattern),
+        // argv[4]=total MB: the rest must be zeros, size must be exact
+        const long filled = atol(argv[3]) * 1024L * 1024L;
+        const long total2 = atol(argv[4]) * 1024L * 1024L;
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) { perror("open verifyhead"); return 1; }
+        unsigned char* b = malloc(CHUNK);
+        long off = 0;
+        ssize_t got;
+        while ((got = pread(fd, b, CHUNK, off)) > 0) {
+            for (ssize_t i = 0; i < got; i++) {
+                unsigned char want = off + i < filled ? byte_at(off + i) : 0;
+                if (b[i] != want) {
+                    fprintf(stderr, "VERIFYHEAD MISMATCH at byte %ld\n", off + i);
+                    return 1;
+                }
+            }
+            off += got;
+        }
+        if (off != total2) {
+            fprintf(stderr, "VERIFYHEAD size %ld want %ld\n", off, total2);
+            return 1;
+        }
+        printf("VERIFY OK\n");
         return 0;
     }
 
