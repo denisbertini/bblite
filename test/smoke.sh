@@ -197,4 +197,19 @@ d = json.load(open(glob.glob(sys.argv[1] + "/wmstats.*.json")[0]))
 assert d["fetches"] == 0 and d["fetch_fallbacks"] >= 1, d
 EOF
 
+# 21. tier pressure degrades to passthrough, NEVER to OOM/ENOSPC: with a
+#     tiny explicit budget, new checkpoints are written directly to the
+#     store (loud warning, counted), the run succeeds, bytes are exact
+rm -f "$ROOT"/capstats.*.json
+BBLITE_STAGE_MAX_BYTES=4194304 BBLITE_STATS="$ROOT/capstats" \
+    $P ./writer plain "$STORE/chkpt_cap" 8              || fail "capacity: run must still succeed"
+./writer verify "$STORE/chkpt_cap" 8 >/dev/null         || fail "capacity: bytes must be on the store"
+python3 - "$ROOT" <<-'EOF' || fail "capacity: stats wrong"
+import glob, json, sys
+d = json.load(open(glob.glob(sys.argv[1] + "/capstats.*.json")[0]))
+assert d["capacity_passthroughs"] >= 1, d
+assert d["files_staged"] == 0, d            # never staged: straight to the store
+assert d["perm_failed"] == 0, d
+EOF
+
 echo "SMOKE OK"

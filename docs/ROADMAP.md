@@ -127,9 +127,37 @@ and byte-exact vs. run-without-bblite for EPOCH SDF and FLASH HDF5 dumps.
 3. **NVMe overflow tier, SLC-aware admission** (staging governor):
    admit only what fits SLC + drain window; tmpfs-first otherwise
    (measured cliff: 1.4–2.1 GiB/s burst → ~0.35 GiB/s sustained).
+   Design settled: a WHOLE-FILE DEMOTION hierarchy (RAM absorber ->
+   NVMe backlog -> store truth), NOT a block cache:
+   - fd-inode law: a staged file has exactly one home at every instant,
+     and only entries with refs==0 (closed, drain-queued - precisely the
+     waiting files) are ever demoted; open files never move.
+   - demotion = copy queued entry RAM->NVMe, flip entry stagePath, drain
+     reads from wherever the file lives; NO promotion, ever; demote
+     BEFORE passthrough (the capacity-passthrough guard becomes the last
+     resort; OOM stays unreachable either way).
+   - snapshots same law: attached fds never move; IDLE snapshots demote
+     to NVMe instead of evicting => restart cache that survives the job,
+     freshness via the immutable-file protocol (store stat mtime+size vs
+     snapshot manifest; no coherence daemon, no cross-job invalidation
+     channel needed).
+   - envelope per-tier: S_ram >= one burst, S_nvme >= un-drained backlog;
+     BBLITE_PROBE gains a third phase measuring the NVMe SUSTAINED
+     currency (post-SLC-cliff number paces demotion, never the burst one).
 4. **Fault policy**: node death with undrained staging loses data by
    design (same as page cache/daemons) — document loudly; optional
    dual-drain (second target) for critical checkpoints.
+   RECOVERY-DRAIN gap named (NVMe-tier review, 2026-12): "NVMe survives
+   an application crash" is only true once bblite RESCANS the staging
+   tier and drains orphans; today a crashed run leaves staged files
+   stranded (unlinked only by manual cleanup). Design: on init, if the
+   staging dir holds entries from a previous pid/boot (name carries pid
+   + boot-id marker), re-enqueue whole closed files for drain BEFORE any
+   new checkpoint opens; refuse to touch files whose store mtime is
+   newer than the staging copy (stale). tmpfs tiers get this for free
+   (gone at reboot); NVMe tiers make it valuable - part of the tiering
+   work package, and honest wording until then: crash-resilience of the
+   staged copy is NOT yet a shipped property.
 
 ### v4 (contingent, pick on v2 results)
 Writeback mode (read-modify-write of undrained files), checkpoint-library
@@ -307,3 +335,29 @@ to the README with a *reason*, never silently skipped.
   honesty-corrected: log-mode no longer "prototype" (shipped, single-node;
   multi-node pending), 0.4 GiB/s labeled reference-system, fetch R1
   listed, badge row + docs link kept).
+* 2026-12: TIER DOCTRINE CORRECTION (user/bbstage-ops challenge: "bbstage
+  stages to NVMe; RAM ends in OOM - why does bblite recommend /dev/shm?").
+  bbstage's own docs encode NVMe-default + shackled tmpfs (preallocate
+  fail-fast, "memory-tight jobs stay on /tmp"); bblite had inverted it
+  under the page-cache framing and never ported the shackles. Fixed:
+  - guidance flipped (README/docs): staging tier = node-local NVMe dir by
+    default; tmpfs opt-in with the cgroup warning stated.
+  - the dangerous outcome "wait 30 s, then ALLOW GROWTH" is WITHDRAWN:
+    under tmpfs it means ENOSPC mid-checkpoint or (shm pages are charged
+    to the job memory cgroup, unswappable) an OOM kill of the whole job.
+    New doctrine: sustained pressure => new checkpoints pass THROUGH
+    direct to the store (the no-bblite baseline: correct, unprotected,
+    loud-once, counted capacity_passthroughs). Never OOM, never ENOSPC at
+    a new open, never silent. Gated by smoke 21 (tiny BBLITE_STAGE_MAX_BYTES
+    budget => passthrough, bytes exact, files_staged==0, exit 0).
+  - pressure sensor = max(tier fs usage, JOB cgroup memory current/max
+    when the tier is tmpfs - the charge that actually decides survival,
+    cgroup v2 + v1 paths, BBLITE_STAGE_MAX_BYTES explicit-budget override);
+    snapshot eviction and the fetch watermark read use the same sensor.
+  - mid-write exhaustion still surfaces ENOSPC to the APPLICATION
+    unchanged (fail-open cannot preserve the staged prefix; the app, not
+    the shim, decides) + one loud WARNING naming the fixes.
+  - multi-tier model ADOPTED as roadmap shape (RAM absorber -> NVMe
+    backlog -> store truth; mirror on read: store -> NVMe cross-job
+    cache -> RAM hot snapshot), governed by the whole-file demotion law
+    in the backlog item above.

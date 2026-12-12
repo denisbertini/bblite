@@ -124,6 +124,8 @@ struct Config {
     bool probe = false;                   // BBLITE_PROBE: measure store, auto-size lanes
     bool fetch = false;                   // BBLITE_FETCH: read snapshots (fetch = drain in reverse)
     std::vector<std::string> fetchPatterns; // BBLITE_FETCH_PATTERN (default: BBLITE_PATTERN)
+    long long stageMaxBytes = 0;          // BBLITE_STAGE_MAX_BYTES: tier budget
+                                          // (pressure denominator; 0 = auto)
 };
 
 // Observable decisions: the envelope is the product, so every one of them
@@ -140,6 +142,7 @@ struct Counters {
     std::atomic<uint64_t> fetchHits{0};        // opens attached to an existing snapshot
     std::atomic<uint64_t> fetchFallbacks{0};   // fetch problem -> read served from store
     std::atomic<uint64_t> snapshotsEvicted{0}; // read cache yielded to the watermark
+    std::atomic<uint64_t> capacityPassthroughs{0}; // new checkpoints written direct: tier at pressure
 };
 
 struct Entry {
@@ -191,6 +194,8 @@ struct State {
     std::atomic<bool> wmWarned{false};
     std::atomic<bool> directWarned{false};
     std::atomic<bool> escapeWarned{false};
+    std::atomic<bool> denyWarned{false};
+    std::atomic<bool> enospcWarned{false};
 };
 State* G = nullptr; // POD: zero-initialized, no dynamic init required
 
@@ -286,25 +291,84 @@ void fsyncDirOf(const std::string& path)
     }
 }
 
+// stageUsagePct(): tier filesystem usage percent (same math as the
+// watermark: currency of the tier, not dd floors).
+int stageUsagePct()
+{
+    struct statvfs vfs;
+    if (statvfs(G->cfg.stageDir.c_str(), &vfs) != 0)
+        return 0;
+    const unsigned long long total = (unsigned long long)vfs.f_blocks * vfs.f_frsize;
+    const unsigned long long avail = (unsigned long long)vfs.f_bavail * vfs.f_frsize;
+    return total ? (int)(100ull * (total - avail) / total) : 0;
+}
+
+long long readNumFile(const char* path)
+{ // small sysfs/procfile scalar; -1 when unreadable. R-> table: the shim
+   // must never route its own diagnostics through its interposers.
+    const int fd = R->open(path, O_RDONLY, 0);
+    if (fd < 0)
+        return -1;
+    char buf[64];
+    const ssize_t n = R->read(fd, buf, sizeof buf - 1);
+    R->close(fd);
+    if (n <= 0)
+        return -1;
+    buf[n] = 0;
+    if (strstr(buf, "max")) // cgroup v2 "no limit"
+        return -1;
+    return strtoll(buf, nullptr, 10);
+}
+
+// The pressure that actually decides admission (see block comment above).
+int stagePressurePct()
+{
+    int pct = stageUsagePct();
+    struct statvfs vfs;
+    if (statvfs(G->cfg.stageDir.c_str(), &vfs) != 0)
+        return pct;
+    if (G->cfg.stageMaxBytes > 0)
+    {
+        const long long used =
+            (long long)(vfs.f_blocks - vfs.f_bavail) * (long long)vfs.f_frsize;
+        const long long p = 100ll * used / G->cfg.stageMaxBytes;
+        pct = std::max(pct, (int)std::min<long long>(100, p));
+        return pct;
+    }
+    const long ftype = (long)(vfs.f_type & 0xffffffffUL);
+    if (ftype == 0x01021994L) // TMPFS_MAGIC: the cgroup charge applies
+    {
+        long long lim = readNumFile("/sys/fs/cgroup/memory.max");
+        long long cur = readNumFile("/sys/fs/cgroup/memory.current");
+        if (lim <= 0 || cur < 0) // cgroup v1 fallback
+        {
+            lim = readNumFile("/sys/fs/cgroup/memory/memory.limit_in_bytes");
+            cur = readNumFile("/sys/fs/cgroup/memory/memory.usage_in_bytes");
+        }
+        if (lim > 0 && lim < (1LL << 60) && cur >= 0)
+            pct = std::max(pct, (int)std::min<long long>(100, 100 * cur / lim));
+    }
+    return pct;
+}
+
 // Blocks the *app writer* while staging sits at/above the watermark and
 // drains are pending: the backpressure edge of the envelope. Bounded
-// (worst case ~30 s, then proceed): bblite must never deadlock an
-// application no matter how sick the store is. Never touches G->mtx while
-// sleeping.
-void watermarkWait()
+// (worst case ~30 s). Returns FALSE when pressure persisted: the caller
+// must then write the new checkpoint DIRECTLY to the store (passthrough).
+// The old doctrine ("allow growth with a warning") is withdrawn: on a
+// tmpfs tier growth under pressure means ENOSPC mid-checkpoint or a
+// cgroup OOM kill - the exact failure bbstage's operations paid for.
+// Passthrough degrades to the no-bblite baseline: correct, just
+// unprotected. Never deadlocks, never OOMs, never fails silently.
+bool watermarkWait()
 {
     if (G->cfg.watermarkPct >= 100)
-        return;
-    for (int spin = 0; spin < 300 && !G->stop.load(); ++spin)
+        return true;
+    for (int spin = 0; spin < 300; ++spin)
     {
-        struct statvfs vfs;
-        if (statvfs(G->cfg.stageDir.c_str(), &vfs) != 0)
-            return;
-        const unsigned long long total = (unsigned long long)vfs.f_blocks * vfs.f_frsize;
-        const unsigned long long avail = (unsigned long long)vfs.f_bavail * vfs.f_frsize;
-        const unsigned long long pct = total ? 100ull * (total - avail) / total : 0;
-        if ((int)pct < G->cfg.watermarkPct)
-            return;
+        const int pct = stagePressurePct();
+        if (pct < G->cfg.watermarkPct)
+            return true;
         bool busy;
         {
             std::lock_guard<std::mutex> lk(G->mtx);
@@ -314,15 +378,18 @@ void watermarkWait()
         {
             if (!G->wmWarned.exchange(true))
                 fprintf(stderr,
-                        "bblite[%d]: WARNING staging %s at %llu%% >= watermark %d%%, nothing "
-                        "drainable pending; allowing growth (open files must close)\n",
-                        (int)getpid(), G->cfg.stageDir.c_str(), pct, G->cfg.watermarkPct);
-            return;
+                        "bblite[%d]: WARNING staging at %d%% >= watermark %d%% with nothing "
+                        "drainable pending; new checkpoints go DIRECT to the store "
+                        "(grow the tier, set BBLITE_STAGE_MAX_BYTES, or use an NVMe tier)\n",
+                        (int)getpid(), pct, G->cfg.watermarkPct);
+            return false;
         }
-        logMsg("watermark backpressure: staging at %llu%%, waiting for drain\n", pct);
+        logMsg("watermark backpressure: staging at %d%%, waiting for drain\n", pct);
         G->cnt.watermarkWaits.fetch_add(1);
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
+    return false // 30 s of pressure: passthrough, not OOM
+        ;
 }
 
 // ------------------------------------------------------------------- drain ---
@@ -903,16 +970,17 @@ void invalidateSnapshot(const std::string& abs)
     R->unlink(marker.c_str());
 }
 
-int stageUsagePct()
-{ // same math as watermarkWait (currency of the tier, not dd floors)
-    struct statvfs vfs;
-    if (statvfs(G->cfg.stageDir.c_str(), &vfs) != 0)
-        return 0;
-    const unsigned long long total = (unsigned long long)vfs.f_blocks * vfs.f_frsize;
-    const unsigned long long avail = (unsigned long long)vfs.f_bavail * vfs.f_frsize;
-    return total ? (int)(100ull * (total - avail) / total) : 0;
-}
-
+// Pressure reading for the tier = the WORST of three signals, because a
+// tmpfs tier has three ways to hurt the job (the OOM lesson from bbstage
+// operations; the guard bblite had never ported until now):
+//  1. the tier filesystem itself filling (all uses),
+//  2. tmpfs usage charged to the JOB: /dev/shm pages are unswappable and
+//     count against the memory cgroup -> filling it OOM-kills the whole
+//     job, compute state included. When the tier is tmpfs and no explicit
+//     budget is set, the job's own cgroup limit/current is the denominator
+//     that actually decides survival,
+//  3. an explicit operator budget (BBLITE_STAGE_MAX_BYTES).
+// stageUsagePct(): tier filesystem usage, the same math as the watermark.
 // LRU eviction over the snapshot subtree only: the namespace separation
 // (.bblite-snap) is what makes eviction safe by construction - undrained
 // WRITES can never be evicted because they live elsewhere. Peers holding
@@ -953,7 +1021,7 @@ void evictSnapshots()
     {
         if (R->unlink(s.path.c_str()) == 0 || errno == ENOENT)
             G->cnt.snapshotsEvicted.fetch_add(1);
-        if (stageUsagePct() < G->cfg.watermarkPct)
+        if (stagePressurePct() < G->cfg.watermarkPct)
             break;
     }
 }
@@ -981,10 +1049,10 @@ int openFetchCommon(const std::string& abs)
         G->cnt.fetchFallbacks.fetch_add(1);
         return -1;
     }
-    if (stageUsagePct() >= G->cfg.watermarkPct)
+    if (stagePressurePct() >= G->cfg.watermarkPct)
     {
         evictSnapshots(); // read cache yields FIRST, never write staging
-        if (stageUsagePct() >= G->cfg.watermarkPct)
+        if (stagePressurePct() >= G->cfg.watermarkPct)
         {
             G->cnt.fetchFallbacks.fetch_add(1);
             logMsg("fetch skipped (staging at watermark): %s served from store\n",
@@ -1183,8 +1251,30 @@ int openCommon(int dirfd, const char* path, int flags, mode_t mode)
     if (G->cfg.logMode)
         return openLogCommon(abs, flags, mode);
 
-    if (flags & O_CREAT)
-        watermarkWait(); // admission control for a new checkpoint
+    // Admission control for a NEWLY staged file, run outside the state
+    // lock (it may sleep). Sustained pressure => this checkpoint is
+    // written DIRECTLY to the store: the no-bblite baseline. (The old
+    // "allow growth anyway" outcome is withdrawn: on a tmpfs tier it
+    // means ENOSPC mid-checkpoint or a cgroup OOM kill.)
+    bool freshCandidate;
+    {
+        std::lock_guard<std::mutex> lk(G->mtx);
+        auto it0 = G->byFinal.find(abs);
+        freshCandidate =
+            !(it0 != G->byFinal.end() && it0->second->stageFd >= 0 && !it0->second->tombstone);
+    }
+    if (freshCandidate && !watermarkWait())
+    {
+        if (!G->denyWarned.exchange(true))
+            fprintf(stderr,
+                    "bblite[%d]: WARNING staging at/over watermark: new checkpoints "
+                    "(e.g. %s) are written DIRECTLY to the store (degraded passthrough; "
+                    "fixes: NVMe tier, bigger tier, BBLITE_STAGE_MAX_BYTES, longer "
+                    "checkpoint interval)\n",
+                    (int)getpid(), abs.c_str());
+        G->cnt.capacityPassthroughs.fetch_add(1);
+        return -1; // real store open: correct, unprotected, counted
+    }
 
     std::lock_guard<std::mutex> lk(G->mtx);
     auto it = G->byFinal.find(abs);
@@ -1473,7 +1563,8 @@ void statsDump()
                            "\"watermark_waits\": %llu, \"commit_barriers\": %llu, "
                            "\"fetches\": %llu, \"bytes_fetched\": %llu, "
                            "\"fetch_hits\": %llu, \"fetch_fallbacks\": %llu, "
-                           "\"snapshots_evicted\": %llu}\n",
+                           "\"snapshots_evicted\": %llu, "
+                           "\"capacity_passthroughs\": %llu}\n",
                            (int)getpid(), G->cfg.enabled ? 1 : 0,
                            (unsigned long long)G->cnt.filesStaged.load(),
                            (unsigned long long)G->cnt.filesPublished.load(),
@@ -1486,7 +1577,8 @@ void statsDump()
                            (unsigned long long)G->cnt.bytesFetched.load(),
                            (unsigned long long)G->cnt.fetchHits.load(),
                            (unsigned long long)G->cnt.fetchFallbacks.load(),
-                           (unsigned long long)G->cnt.snapshotsEvicted.load());
+                           (unsigned long long)G->cnt.snapshotsEvicted.load(),
+                           (unsigned long long)G->cnt.capacityPassthroughs.load());
     if (n <= 0)
         return;
     const int fd = R->open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -1612,6 +1704,8 @@ void initOnce()
             cfg.logMode = atoi(v) != 0;
         if (const char* v = getenv("BBLITE_PROBE"))
             cfg.probe = atoi(v) != 0;
+        if (const char* v = getenv("BBLITE_STAGE_MAX_BYTES"))
+            cfg.stageMaxBytes = atoll(v);
         if (const char* v = getenv("BBLITE_FETCH"))
             cfg.fetch = atoi(v) != 0;
         if (const char* v = getenv("BBLITE_FETCH_PATTERN"))
@@ -1764,18 +1858,39 @@ int creat(const char* path, mode_t mode)
     return fd >= 0 ? fd : R->creat(path, mode);
 }
 
+namespace { // diagnostics helper for the write interposers below
+void stageFullMidWriteWarning()
+{
+    if (!G->enospcWarned.exchange(true))
+        fprintf(stderr,
+                "bblite[%d]: WARNING staging tier EXHAUSTED mid-write: the error is "
+                "returned to the application UNCHANGED (bblite cannot fail-open here "
+                "without losing the bytes already in the tier). Fix the envelope: NVMe "
+                "staging tier (the bbstage default), bigger tier, or longer checkpoint "
+                "interval; capacity passthrough of NEW checkpoints is already active "
+                "at the watermark.\n",
+                (int)getpid());
+}
+} // namespace
+
 ssize_t write(int fd, const void* buf, size_t n)
 {
     initOnce();
     EntryPtr e = findEntry(fd);
-    return R->write(e ? e->stageFd : fd, buf, n);
+    const ssize_t r = R->write(e ? e->stageFd : fd, buf, n);
+    if (r < 0 && e && errno == ENOSPC)
+        stageFullMidWriteWarning();
+    return r;
 }
 
 ssize_t pwrite(int fd, const void* buf, size_t n, off_t off)
 {
     initOnce();
     EntryPtr e = findEntry(fd);
-    return R->pwrite(e ? e->stageFd : fd, buf, n, off);
+    const ssize_t r = R->pwrite(e ? e->stageFd : fd, buf, n, off);
+    if (r < 0 && e && errno == ENOSPC)
+        stageFullMidWriteWarning();
+    return r;
 }
 
 ssize_t read(int fd, void* buf, size_t n)

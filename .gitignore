@@ -2,4 +2,5 @@ libbblite.so
 writer
 mpigate
 sharedgate
+fetchgate
 *.o
