@@ -126,9 +126,13 @@ total — the full table is in
   process until every buffered file has reached the shared disk — your
   restart files are always ready for the next batch job.
 - **Loud error reporting:** if the shared filesystem stays broken after
-  retries, the run halts with **exit code 70** and a "restart from the
-  previous checkpoint" message, rather than leaving silent, incomplete
-  checkpoints behind.
+  retries, the run halts with **exit code 70** — the traditional
+  `EX_SOFTWARE` code for an unrecoverable infrastructure failure, one
+  no solver uses for its own errors — plus a "restart from the previous
+  checkpoint" message. Schedulers, workflow engines and `set -e`
+  scripts all watch that number: a run that could not publish its
+  checkpoints can never report success and never trigger a dependent
+  restart on missing data.
 - **Immediate local reads:** a process reading back a checkpoint it just
   wrote gets the fast local copy.
 - **Read snapshots:** with `BBLITE_FETCH=1`, reading a published

@@ -38,7 +38,7 @@ beyond libc/pthread; optional MPI runtime detected at runtime):
 
 | gate | what it proves | status |
 |---|---|---|
-| `test/smoke.sh` (17 tests) | spill, stdio, fsync barrier, slot reuse, passthrough, cadence soak, disabled-mode, **split-publish regression**, shrink re-publish, sparse grow, **rename chains**, unlink-no-resurrect, stats counters, **hard store failure -> exit 70 loud failure**, **transient failure self-heal**, log-mode merge, store probe mechanics | PASS (gcc, clang) |
+| `test/smoke.sh` (21 tests) | spill, stdio, fsync barrier, slot reuse, passthrough, cadence soak, disabled-mode, **split-publish regression**, shrink re-publish, sparse grow, **rename chains**, unlink-no-resurrect, stats counters, **hard store failure -> exit 70 loud failure**, **transient failure self-heal**, log-mode merge, store probe mechanics, fetch snapshots, fetch fallback doctrine, watermark priority, capacity passthrough | PASS (gcc, clang) |
 | `test/run_mpi.sh mpigate` (np=2, np=4) | POSIX and MPI-IO (ROMIO) checkpoint paths written under the shim; cross-rank visibility after one `MPI_Barrier`; byte-exact verify of every rank's files by every rank | PASS (Intel MPI, MPICH/CI) |
 | `test/run_mpi.sh sharedgate` (np=2, np=4) | **same-node multi-rank shared file**: N disjoint ranges of ONE logical file, barrier-commit, byte-exact full-file verify. Scope is honest: same-node only — multi-node shared files are the v2 log-merge design | PASS (Intel MPI) |
 | `BBLITE_STATS` | decision counters exact (asserted by smoke 13); the money experiment's measurement channel | PASS |
