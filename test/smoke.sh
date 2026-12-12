@@ -130,4 +130,13 @@ BBLITE_LOGMODE=1 $P ./writer vanish "$STORE/chkpt_loggone" 2
 [ ! -e "$STORE/chkpt_loggone" ]                    || fail "logmode: vanished file resurrected"
 [ -z "$(find "$STAGE" -name '*.bblite-part.*' -print -quit)" ] || fail "logmode: parts leaked"
 
+# 17. store probe (mechanics): local-rank-0 probes, prints its measurement,
+#     grows the pool, leaves no probe files; checkpoints stay exact
+$P env BBLITE_PROBE=1 ./writer loop "$STORE/chkpt_probe" 4 4 300 >/dev/null 2>"$ROOT/probe.err"
+grep -q 'probe: 1-stream' "$ROOT/probe.err"        || fail "probe: no measurement line"
+[ -z "$(find "$STORE" -name '.bblite-probe.*' -print -quit)" ] || fail "probe: litter left"
+for i in 0000 0001; do
+    [ -f "$STORE/chkpt_probe_$i" ]                 || fail "probe: checkpoint $i missing"
+done
+
 echo "SMOKE OK"

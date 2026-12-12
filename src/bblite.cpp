@@ -121,6 +121,7 @@ struct Config {
     std::string statsPath;                // BBLITE_STATS: dump <path>.<pid>.json at exit
     int retryLimit = 8;                   // failed-drain retries per file before permanent
     bool logMode = false;                 // BBLITE_LOGMODE: per-writer sparse parts + merge
+    bool probe = false;                   // BBLITE_PROBE: measure store, auto-size lanes
 };
 
 // Observable decisions: the envelope is the product, so every one of them
@@ -175,6 +176,7 @@ struct State {
     std::unordered_map<std::string, EntryPtr> byFinal;
     std::unordered_map<FILE*, int> ourFile;    // fdopen'd FILE* -> app fd
     std::atomic<bool> stop{false};
+    std::atomic<bool> stopProbe{false};
     std::atomic<int> live{0};             // workers currently inside a drain
     std::atomic<int> permFailed{0};       // files whose retry budget is gone
     std::atomic<uint64_t> seq{0};
@@ -509,6 +511,91 @@ void workerLoop()
             G->cv.notify_all();
         }
     }
+}
+
+// ------------------------------------------------------------------ probe ---
+// BBLITE_PROBE=1 (bbstage's probe discipline in miniature): measure the
+// store's BUFFERED currency (never dd oflag=direct floors - they lie by
+// ~25x, DESIGN 3) with one fsync-terminated stream, then four concurrent
+// ones, and grow the drain pool to the observed scaling factor. Runs on
+// one process per node (local rank 0) so a 1000-rank start does not turn
+// init into a store assault. Opt-in; probe files are hidden dot-files,
+// unlinked on completion (a crash may leave litter, never corruption).
+bool isLocalRank0()
+{
+    const char* v = getenv("SLURM_LOCALID");
+    if (v)
+        return atoi(v) == 0;
+    v = getenv("PMI_LOCAL_RANK");
+    if (v)
+        return atoi(v) == 0;
+    v = getenv("OMPI_COMM_WORLD_LOCAL_RANK");
+    if (v)
+        return atoi(v) == 0;
+    return true; // standalone process
+}
+
+double probePhase(int streams)
+{ // buffered MiB/s, fsync-terminated; wall-clock over concurrent writers
+    const size_t CHUNK = 4u << 20;
+    const int CHUNKS = 6; // 24 MiB per stream
+    std::vector<std::thread> ts;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < streams; ++i)
+        ts.emplace_back([i] {
+            char p[PATH_MAX];
+            snprintf(p, sizeof p, "%s/.bblite-probe.%d.%d", G->cfg.store.c_str(),
+                     (int)getpid(), i);
+            R->unlink(p); // own stale litter from an earlier crash
+            const int fd = R->open(p, O_RDWR | O_CREAT | O_TRUNC, 0644);
+            if (fd < 0)
+                return;
+            std::vector<char> b(CHUNK, 7);
+            for (int c = 0; c < CHUNKS && !G->stopProbe.load(); ++c)
+            {
+                ssize_t put = 0;
+                while (put < (ssize_t)CHUNK)
+                {
+                    const ssize_t w = R->write(fd, b.data() + put, CHUNK - put);
+                    if (w <= 0)
+                        break;
+                    put += w;
+                }
+            }
+            R->fsync(fd);
+            R->close(fd);
+            R->unlink(p);
+        });
+    for (auto& t : ts)
+        t.join();
+    const double secs =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return (double)streams * CHUNKS * CHUNK / 1048576.0 / std::max(secs, 1e-6);
+}
+
+void probeLoop()
+{
+    const double r1 = probePhase(1);
+    if (G->stopProbe.load() || G->stop.load())
+        return;
+    const double r4 = probePhase(4);
+    const double scale = r4 / std::max(r1, 0.01);
+    int target = (int)(scale + 0.5); // scale >= 0; no <cmath> in the shim
+    if (target < 1)
+        target = 1;
+    if (target > 16)
+        target = 16;
+    {
+        std::lock_guard<std::mutex> lk(G->mtx);
+        if (!G->stop.load())
+            while ((int)G->workers.size() < target)
+                G->workers.emplace_back(workerLoop);
+    }
+    fprintf(stderr,
+            "bblite[%d]: probe: 1-stream %.0f MiB/s, 4-stream %.0f MiB/s (x%.1f "
+            "scaling) -> drain lanes=%d\n",
+            (int)getpid(), r1, r4, scale, target);
+    fflush(stderr);
 }
 
 // ------------------------------------------------- v2: per-writer parts ---
@@ -1226,6 +1313,8 @@ void initOnce()
             cfg.retryLimit = atoi(v);
         if (const char* v = getenv("BBLITE_LOGMODE"))
             cfg.logMode = atoi(v) != 0;
+        if (const char* v = getenv("BBLITE_PROBE"))
+            cfg.probe = atoi(v) != 0;
         if (cfg.retryLimit < 0)
             cfg.retryLimit = 0;
         if (cfg.lanes < 1)
@@ -1240,6 +1329,8 @@ void initOnce()
         {
             for (int i = 0; i < cfg.lanes; ++i)
                 p->workers.emplace_back(workerLoop);
+            if (cfg.probe && isLocalRank0())
+                std::thread(probeLoop).detach();
             if (cfg.verbose)
                 fprintf(stderr, "bblite[%d]: ON store=%s stage=%s patterns=%zu lanes=%d wm=%d%%\n",
                         (int)getpid(), cfg.store.c_str(), cfg.stageDir.c_str(),
@@ -1275,9 +1366,15 @@ __attribute__((destructor)) void bbliteDtor()
         fflush(stderr);
         _exit(70);
     }
-    G->stop.store(true);
+    G->stopProbe.store(true); // probe observes this between chunks; it is
+    G->stop.store(true);      // detached - exit must never wait on it
     G->cv.notify_all();
-    for (auto& t : G->workers)
+    std::vector<std::thread> workers;
+    {
+        std::lock_guard<std::mutex> lk(G->mtx);
+        workers.swap(G->workers); // snapshot: probe cannot add past stop
+    }
+    for (auto& t : workers)
         if (t.joinable())
             t.join();
 }

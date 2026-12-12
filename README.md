@@ -82,6 +82,7 @@ Nothing matches → nothing changes: with `BBLITE` unset, or a file outside
 | `BBLITE_MPI_SYNC` | `0` | Interpose `MPI_Barrier` / `MPI_File_close` / `MPI_Finalize`: staged bytes become durable at close and visible across ranks at every barrier (double-barrier commit). Adds real drain work at each barrier — opt in deliberately. |
 | `BBLITE_RETRY_LIMIT` | `8` | Failed-drain retries per file (exponential backoff 200 ms … 3.2 s). Exhaustion is permanent and LOUD: the file stays staged, every commit point reports failure, and the process exits with code **70** instead of pretending the checkpoint exists. |
 | `BBLITE_LOGMODE` | `0` | v2 prototype: multi-writer shared files via per-writer sparse part-files + extent-overlay merge at the commit rendezvous. Required for shared checkpoint files across ranks; single-node complete today, multi-node merge is the cluster work package (docs/ROADMAP.md §2-v2). |
+| `BBLITE_PROBE` | `0` | One process per node (local rank 0) measures the store's buffered currency at init (1 stream, then 4, fsync-terminated) and grows the drain pool to the observed scaling factor; prints `probe: 1-stream … 4-stream … -> drain lanes=N`. Sized by measurement, not by tuning constant. |
 | `BBLITE_VERBOSE` | `0` | Log staging/drain decisions to stderr. |
 | `BBLITE_STATS` | — | Prefix for a per-process JSON of the decision counters (`<prefix>.<pid>.json`: files staged/published, bytes published, drain failures, watermark waits, commit barriers). Written at exit; `bblite_stats_dump()` mid-run. |
 

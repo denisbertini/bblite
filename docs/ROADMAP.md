@@ -38,7 +38,7 @@ beyond libc/pthread; optional MPI runtime detected at runtime):
 
 | gate | what it proves | status |
 |---|---|---|
-| `test/smoke.sh` (15 tests) | spill, stdio, fsync barrier, slot reuse, passthrough, cadence soak, disabled-mode, **split-publish regression**, shrink re-publish, sparse grow, **rename chains**, unlink-no-resurrect, stats counters, **hard store failure -> exit 70 loud failure**, **transient failure self-heal** | PASS (gcc, clang) |
+| `test/smoke.sh` (17 tests) | spill, stdio, fsync barrier, slot reuse, passthrough, cadence soak, disabled-mode, **split-publish regression**, shrink re-publish, sparse grow, **rename chains**, unlink-no-resurrect, stats counters, **hard store failure -> exit 70 loud failure**, **transient failure self-heal**, log-mode merge, store probe mechanics | PASS (gcc, clang) |
 | `test/run_mpi.sh mpigate` (np=2, np=4) | POSIX and MPI-IO (ROMIO) checkpoint paths written under the shim; cross-rank visibility after one `MPI_Barrier`; byte-exact verify of every rank's files by every rank | PASS (Intel MPI, MPICH/CI) |
 | `test/run_mpi.sh sharedgate` (np=2, np=4) | **same-node multi-rank shared file**: N disjoint ranges of ONE logical file, barrier-commit, byte-exact full-file verify. Scope is honest: same-node only — multi-node shared files are the v2 log-merge design | PASS (Intel MPI) |
 | `BBLITE_STATS` | decision counters exact (asserted by smoke 13); the money experiment's measurement channel | PASS |
@@ -144,10 +144,13 @@ acceleration from staging.
   `include/bblite.h` is the public API); ~~stats export~~ **done**
   (`BBLITE_STATS` JSON incl. `perm_failed`, asserted by smoke 13) — the
   money experiment can consume it directly.
-* Governor: init-time store probe (W buffered streams, ramp to plateau —
-  same discipline as DESIGN §3) to auto-size `BBLITE_DRAIN_LANES`;
-  per-lane pacing token bucket so a store slowdown degrades smoothly
-  instead of queueing full-rate lanes against a saturated client.
+* Governor: ~~init-time store probe~~ **done** (`BBLITE_PROBE=1`: local-
+  rank-0, 1-stream vs 4-stream buffered fsync-terminated phases — the
+  measured-currency discipline, never dd-direct floors; pool grows to the
+  scaling factor; mechanics gated by smoke 17, **calibration on the real
+  store is part of cluster day**). Remaining: per-lane pacing token bucket
+  so a store slowdown degrades smoothly instead of queueing full-rate
+  lanes against a saturated client.
 * Ops: single-header `bblite.h` for the export API; `BBLITE_LOG=<file>`
   (rank-stamped, append-safe); version stamp `BBLITE_VERSION` +
   `--bblite-version` env query for support tickets.
