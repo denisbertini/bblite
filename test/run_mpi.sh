@@ -11,6 +11,13 @@ command -v mpirun >/dev/null || { echo "SKIP: no mpirun on PATH" >&2; exit 0; }
 [ -x sharedgate ] || mpicc -O2 -o sharedgate test/sharedgate.c
 
 NP=${NP:-4}
+# tripwire (learned the hard way): a stale or wrongly-linked gate tests the
+# MPI you did NOT mean to test; an LD_LIBRARY_PATH leaking another MPI's
+# libmpi in at link or run time is enough. Record the linkage of everything.
+for b in mpigate sharedgate; do
+    ldd $b 2>/dev/null | grep -q 'libmpi\.so' && \
+        echo "gate $b links: $(ldd $b | grep -m1 'libmpi\.so' | awk '{print $1, $3}')"
+done
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/bblite-mpigate.XXXXXX")
 trap 'rm -rf "$ROOT"' EXIT
 STORE=$ROOT/store STAGE=$ROOT/stage
@@ -20,22 +27,37 @@ export BBLITE=1 BBLITE_STORE="$STORE" BBLITE_STAGING_DIR="$STAGE" \
        BBLITE_VERBOSE=${V:-0}
 export LD_PRELOAD=$PWD/libbblite.so
 
-# propagate LD_PRELOAD explicitly across launcher boundaries (flags differ)
+# propagate LD_PRELOAD explicitly across launcher boundaries (flags differ).
+# MPIRUN_EXTRA carries e.g. "--mca io_ompio_file_system direct" (OMPIO) or
+# "-genv ROMIO_HINTS ..." so the gate can pin engine internals per variant.
 run_gate() {  # $1 = gate binary, $2 = BBLITE_LOGMODE (0/1); fresh env per gate
     local BIN=$1 MODE=${2:-0}
     local OUT=$ROOT/out.$BIN.$MODE
-    export BBLITE_LOGMODE=$MODE
-    if mpirun --version 2>&1 | grep -qi 'open rtem\|openmpi'; then
-        mpirun -np "$NP" -x BBLITE -x BBLITE_STORE -x BBLITE_STAGING_DIR \
+    export BBLITE_LOGMODE=$MODE BBLITE_STATS=$ROOT/stats.$BIN.$MODE
+    rm -f "$ROOT"/stats.$BIN.$MODE.*.json
+    if mpirun --version 2>&1 | grep -qiE 'open.?rte[m]?|open.?mpi'; then
+        mpirun -np "$NP" ${MPIRUN_EXTRA:-} -x BBLITE -x BBLITE_STORE -x BBLITE_STAGING_DIR \
             -x BBLITE_PATTERN -x BBLITE_DRAIN_LANES -x BBLITE_MPI_SYNC \
-            -x BBLITE_LOGMODE -x LD_PRELOAD ./"$BIN" >"$OUT" 2>&1 || true
+            -x BBLITE_LOGMODE -x BBLITE_STATS -x LD_PRELOAD ./"$BIN" >"$OUT" 2>&1 || true
     else
         # MPICH / Intel MPI: environment is inherited; -genv for the critical one
-        mpirun -np "$NP" -genv LD_PRELOAD "$PWD/libbblite.so" ./"$BIN" >"$OUT" 2>&1 \
-          || mpirun -np "$NP" ./"$BIN" >"$OUT" 2>&1 || true
+        mpirun -np "$NP" ${MPIRUN_EXTRA:-} -genv LD_PRELOAD "$PWD/libbblite.so" ./"$BIN" >"$OUT" 2>&1 \
+          || mpirun -np "$NP" ${MPIRUN_EXTRA:-} ./"$BIN" >"$OUT" 2>&1 || true
     fi
     cat "$OUT"
     grep -q "${BIN^^} OK" "$OUT" || { echo "$BIN (logmode=$MODE) FAIL" >&2; exit 1; }
+    # the gate passing is not enough: prove the traffic went THROUGH bblite,
+    # not around it (an engine escaping staging still writes byte-exact data)
+    python3 - "$ROOT" "stats.$BIN.$MODE" <<'EOF' || exit 1
+import glob, json, sys
+root, pfx = sys.argv[1], sys.argv[2]
+files = glob.glob(f"{root}/{pfx}.*.json")
+staged = sum(json.load(open(f)).get("files_staged", 0) for f in files)
+pub = sum(json.load(open(f)).get("files_published", 0) for f in files)
+if not files or staged == 0:
+    sys.exit(f"STAGED-TRAFFIC PROOF FAILED: {len(files)} stats files, files_staged={staged}")
+print(f"staged traffic proven: {staged} files staged, {pub} published, {len(files)} rank stats")
+EOF
     echo "$BIN OK (np=$NP, logmode=$MODE)"
 }
 run_gate mpigate 0

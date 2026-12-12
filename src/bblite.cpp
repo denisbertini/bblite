@@ -658,6 +658,7 @@ int openLogCommon(const std::string& abs, int flags, mode_t mode)
     std::lock_guard<std::mutex> lk(G->mtx);
     G->logFdMap[fd] = le;
     G->logByFinal[abs].push_back(le);
+    G->cnt.filesStaged.fetch_add(1); // log-mode staging counts like any other
     logMsg("log-mode staged %s -> %s\n", abs.c_str(), partPath.c_str());
     return fd;
 }
@@ -802,6 +803,7 @@ bool mergeAllLogs()
             fsyncDirOf(abs);
         if (!ok)
         {
+            G->cnt.drainFailures.fetch_add(1);
             R->unlink(tmp);
             R->unlink(marker.c_str()); // let the next commit retry this generation
             fprintf(stderr, "bblite[%d]: merge of %s failed (%s)\n", (int)getpid(),
@@ -809,6 +811,8 @@ bool mergeAllLogs()
             allOk = false;
             continue;
         }
+        G->cnt.filesPublished.fetch_add(1);
+        G->cnt.bytesPublished.fetch_add(maxEnd);
         for (const std::string& p : parts)
             R->unlink(p.c_str());
         {

@@ -248,3 +248,25 @@ to the README with a *reason*, never silently skipped.
   and tombstones the old version so its queued drain cannot retroactively
   fail the run (found by CI: the discarded entry retried forever on
   intentionally-lost data).
+* 2026-12: Open MPI >= 5 dropped ROMIO (OMPIO is its only MPI-IO). Measured
+  bblite under real OMPIO (Open MPI 5.0.11): ALL gates pass np=2/4 incl.
+  log mode and the MCA data-path variants (num_aggregators=1 with tiny
+  cycle buffer, overwrite_amode). Observer preload: OMPIO uses `writev`
+  (~16/rank) and fcntl POSIX locks (~33/rank), neither interposed by
+  bblite — and correctness holds because the fd-inode design makes
+  non-interposed fd-based calls land on the staging inode anyway, and
+  locks lock that same inode. No adaptation needed at the libc layer;
+  one open design question for multi-node v2: OMPIO/ROMIO aggregation
+  routes bytes for a peer's byte ranges through the AGGREGATOR's fd, so
+  those bytes stage on the aggregator's node — the multi-node merge
+  channel must be part-aware in that sense too. CI now gates BOTH
+  MPI-IO lineages (MPICH/ROMIO job + Open MPI/OMPIO job).
+* 2026-12: gates must prove their traffic goes THROUGH bblite, not merely
+  produce byte-exact files (a bypassing engine writes correct files too).
+  run_mpi.sh now asserts files_staged>0 from BBLITE_STATS per gate and
+  prints each gate binary's libmpi linkage (a stale gate linked against a
+  different MPI than intended silently tested the wrong engine - found
+  when a "OMPIO" run turned out to execute an Intel-built binary: GNU ld
+  resolves -lmpi through the ambient LD_LIBRARY_PATH at link time).
+  Log-mode counters (files_staged/files_published) were missing and are
+  now counted: stats prove winner election (N staged, 1 published).
