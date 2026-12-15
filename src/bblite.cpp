@@ -60,6 +60,10 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/vfs.h>  // statfs + f_type/TMPFS_MAGIC (glibc's statvfs lacks it)
+#ifndef TMPFS_MAGIC
+#define TMPFS_MAGIC 0x01021994L
+#endif
 #include <dirent.h>
 
 #include <algorithm>
@@ -342,8 +346,11 @@ int stagePressurePct()
         pct = std::max(pct, (int)std::min<long long>(100, p));
         return pct;
     }
-    const long ftype = (long)(vfs.f_type & 0xffffffffUL);
-    if (ftype == 0x01021994L) // TMPFS_MAGIC: the cgroup charge applies
+    // TMPFS check must use statfs: struct statvfs (POSIX) has NO f_type in
+    // glibc -- the field lives in struct statfs (sys/vfs.h). Caught by the
+    // EL9/gcc-15 image build; the laptop lib predates this code entirely.
+    struct statfs sfs;
+    if (statfs(G->cfg.stageDir.c_str(), &sfs) == 0 && sfs.f_type == (long)TMPFS_MAGIC)
     {
         long long lim = readNumFile("/sys/fs/cgroup/memory.max");
         long long cur = readNumFile("/sys/fs/cgroup/memory.current");
