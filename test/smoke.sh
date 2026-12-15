@@ -97,22 +97,29 @@ assert d["bytes_published"] >= 8 * 1024 * 1024   # full-image publish (may re-pu
 assert d["commit_barriers"] >= 1                 # the exit barrier counted
 EOF
 
-# 14. hard drain failure = LOUD, never silent: store unwritable -> bounded
+# 14. hard drain failure = LOUD, never silent: store unusable -> bounded
 #     retries, then exit code 70 and NOTHING published (a missing file is
-#     honest; a stale one would not be)
-mkdir -p "$ROOT/deadstore" && chmod 500 "$ROOT/deadstore"
+#     honest; a stale one would not be). FILE-AS-STORE, not chmod 500: chmod
+#     blocking is a silent NO-OP for root (setuid image builds), whereas
+#     ENOTDIR under a file path fails identically at every privilege.
+touch "$ROOT/deadstore"
 rc=0
 BBLITE_RETRY_LIMIT=2 BBLITE_STORE="$ROOT/deadstore" \
     $P ./writer plain "$ROOT/deadstore/chkpt_dead" 2 2>$ROOT/dead.err || rc=$?
-chmod 700 "$ROOT/deadstore"
 [ $rc -eq 70 ]                                   || fail "hard failure: exit code $rc != 70"
 grep -q 'FINAL FAILURE' "$ROOT/dead.err"         || fail "hard failure: not loud"
 grep -q 'FATAL' "$ROOT/dead.err"                 || fail "hard failure: no FATAL at exit"
-[ ! -e "$ROOT/deadstore/chkpt_dead" ]            || fail "hard failure: partial file published"
-rm -rf "$ROOT/deadstore"
+[ -f "$ROOT/deadstore" ] && [ ! -s "$ROOT/deadstore" ] || fail "hard failure: store mutated"
+rm -f "$ROOT/deadstore"
 
 # 15. transient store failure self-heals: store blocked for ~1 s during a
-#     checkpoint cadence -> retries absorb it, exit 0, ALL checkpoints present
+#     checkpoint cadence -> retries absorb it, exit 0, ALL checkpoints present.
+#     chmod-based blocking needs non-root; a root sandbox would pass this
+#     gate vacuously, so it says so instead of pretending.
+if [ "$(id -u)" = 0 ]; then
+    echo "NOTE gate 15: chmod-store-block is a root no-op -- skipped in root" \
+         "builds; covered by every unprivileged run (dev laptops)."
+else
 $P ./writer loop "$STORE/chkpt_heal" 2 6 300 >/dev/null &
 LOOPPID=$!
 sleep 0.6; chmod 500 "$STORE"
@@ -121,6 +128,7 @@ wait $LOOPPID                                      || fail "transient: writer ex
 for i in 0000 0001; do
     [ -f "$STORE/chkpt_heal_$i" ]                  || fail "transient: healed file $i missing"
 done
+fi
 
 # 16. log mode (v2 prototype, single process): sparse part + merge at the
 #     commit barrier publishes the image; unlink sweeps parts and marker
