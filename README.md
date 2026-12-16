@@ -12,6 +12,9 @@ a RAM disk like `/dev/shm` works too once you set a memory budget — and
 then quietly copying it to the shared storage in the background while
 your physics calculations continue.
 
+![bblite concept: the app writes to fast local disk, bblite moves the
+checkpoint to the durable store while the run continues](docs/images/bblite-concept.jpg)
+
 - **Zero code changes:** you do not need to edit or recompile your solver.
 - **No admin privileges needed:** runs entirely in user space — no root
   access, system daemons, or cluster setup required.
